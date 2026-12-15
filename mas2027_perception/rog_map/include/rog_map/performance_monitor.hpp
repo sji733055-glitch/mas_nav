@@ -141,17 +141,10 @@ struct RuntimeStats {
     double field_update_interval_ms{0.0};
     double field_update_hz_window{0.0};
     /// 相邻两次 updateMapInternal 返回之间的真实墙钟间隔（ms）。与 total_update_time 的差
-    /// 是它没覆盖到的开销（可视化快照构建、掉帧空档），只盯它会低估地图的真实更新周期。
+    /// 是两次更新之间的等待和调度开销。
     double update_period_ms{0.0};
     /// update_period_ms - total_update_time，即上面那段不可见开销。
     double update_unaccounted_ms{0.0};
-    /// 最近一次可视化快照构建耗时（ms），发生在 updateMapInternal() 之后，是
-    /// update_unaccounted_ms 的主要成分；按发布频率限频正是为了省掉这份重复遍历投影层的开销。
-    double last_viz_time_ms{0.0};
-    /// 本统计窗口内：可视化快照实际构建次数 / 因限频跳过的次数（窗口累计，写进 CSV）。
-    /// 两者之比即是限频省下来的比例：点云 20 Hz、发布 5 Hz 时约为 1:3。
-    double viz_built_count{0.0};
-    double viz_skipped_count{0.0};
     double query_snapshot_alloc_time{0.0};
     double query_copy_values_time{0.0};
     double query_copy_types_height_delta_confidence_time{0.0};
@@ -230,18 +223,6 @@ public:
     void recordCloudDropOdomTimeout();
     void recordValidCloud(double odom_age_ms);
     void recordOdom(double stamp);
-    /// 可视化快照：本次构建了几次、因限频跳过几次。限频跳过的次数远多于构建次数说明
-    /// visualization.rate 明显低于点云频率，省下来的正是重复构建的开销。
-    void recordVizFrameBuilt();
-    void recordVizFrameSkipped();
-    /// 记录最近一次可视化快照构建耗时（ms）。写入 updateWorkerLoop 所在线程，
-    /// 由下一次 fillInputStats() 带进 CSV，因此 CSV 里该列可能落后一行，按 1 s 窗口看无影响。
-    void recordVizFrameTime(double ms) {
-        if (!enabled()) {
-            return;
-        }
-        last_viz_time_ms_ = ms;
-    }
     void fillInputStats(RuntimeStats& stats);
     void observeUpdate(const RuntimeStats& stats);
     void close();
@@ -291,13 +272,6 @@ private:
     double last_valid_update_stamp_{0.0};
     /// 上一次 observeUpdate 的 steady_clock 纳秒值，用于算 update_period_ms。
     long long last_observe_ns_{0};
-    /// 最近一次可视化快照构建耗时（ms，见 recordVizFrameTime）与窗口内计数。
-    double last_viz_time_ms_{0.0};
-    /// 窗口累计（不清零）与「自上次取走后新增」（取走即清零）两份计数。
-    double viz_built_total_{0.0};
-    double viz_skipped_total_{0.0};
-    double viz_built_since_take_{0.0};
-    double viz_skipped_since_take_{0.0};
     WindowAccumulator window_{};
     std::mutex mutex_;
 };

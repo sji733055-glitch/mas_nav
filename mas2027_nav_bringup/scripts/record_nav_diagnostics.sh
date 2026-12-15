@@ -79,7 +79,11 @@ touch "${RUN_DIR}/start.marker"
 # more reliable than ros2 param dump after the nodes have exited.
 mkdir -p "${RUN_DIR}/config"
 for file in \
+  "${WORKSPACE}"/mas2027_nav_executor/config/*.yaml \
+  "${WORKSPACE}"/mas2027_nav_bringup/config/*.yaml \
   "${WORKSPACE}"/src/mas2027_nav_executor/config/*.yaml \
+  "${WORKSPACE}"/src/mas2027_perception/map_server/config/*.yaml \
+  "${WORKSPACE}"/mas2027_perception/map_server/config/*.yaml \
   "${WORKSPACE}"/src/mas2027_nav_bringup/config/*.yaml \
   "${WORKSPACE}"/src/mas2027_robot_description/urdf/*.urdf; do
   [[ -f "${file}" ]] || continue
@@ -95,23 +99,12 @@ TOPICS=(
   /goal_pose
   /cmd_vel
   /nav_executor/chassis_cmd
-  /nav_executor/region_status
   /opt_path
-  /nav_executor/minco_path
-  /nav_executor/global_plan
-  /nav_executor/debug/minco_trajectory
-  /nav_executor/debug/global_plan
+  /opt_path_vis
+  /astar_path_vis
   /nav_executor/debug/safe_corridor
-  /nav_executor/online_global_map
-  /nav_executor/online_terrain_map
-  /nav_executor/online_terrain_uphill
-  /rog_map/layer_type
-  /rog_map/layer_value
-  /rog_map/terrain_label
-  /rog_map/layer_height_delta
-  /rog_map/field
-  /rog_map/occupied
-  /rog_map/raw_occupied
+  /global_map
+  /local_map
 )
 if [[ "${RECORD_CLOUD}" != "0" ]]; then
   TOPICS+=(/cloud_registered_full)
@@ -227,8 +220,8 @@ CONFIG_COUNT="$(find "${RUN_DIR}/config" -maxdepth 1 -type f 2>/dev/null | wc -l
   echo "bag_info=${RUN_DIR}/bag_info.txt"
   echo
   echo "Analysis hints:"
-  echo "  - compare /rog_map/layer_type and /rog_map/layer_height_delta at failure times"
-  echo "  - compare /nav_executor/online_terrain_map with /nav_executor/online_global_map"
+  echo "  - compare /local_map with /cloud_registered_full at failure times"
+  echo "  - compare /global_map with /local_map"
   echo "  - grep logs for 'Region status transition' and 'open set exhausted'"
   echo "  - grep logs for 'Narrow-passage continuation active'"
 } > "${RUN_DIR}/README.txt"
@@ -241,7 +234,7 @@ if [[ -z "${MESSAGE_COUNT}" || "${MESSAGE_COUNT}" == "0" ]]; then
   echo "WARNING: bag has no messages; check that navigation was running while recording." >&2
 fi
 if [[ "${CSV_COUNT}" -eq 0 ]]; then
-  echo "WARNING: no minco/rog_map CSV copied; check planner performance paths." >&2
+  echo "WARNING: no MINCO CSV copied; check planner performance paths." >&2
 fi
 echo "Recorded run: ${RUN_DIR} (messages=${MESSAGE_COUNT:-unknown}, logs=${LOG_COUNT}, csv=${CSV_COUNT})"
 trap - INT TERM HUP

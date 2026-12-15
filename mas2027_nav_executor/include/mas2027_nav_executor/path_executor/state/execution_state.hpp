@@ -2,14 +2,17 @@
 
 #include <cstdint>
 #include <limits>
-#include <optional>
 
 #include "geometry_msgs/msg/twist.hpp"
-#include "interfaces/msg/mpc_position_command.hpp"
+#include "mas2027_nav_executor/common/trajectory_plan.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/time.hpp"
+#include "mas2027_nav_executor/path_executor/state/execution_environment.hpp"
 
 namespace mas2027_nav_executor {
+
+// 随雷达旋转的导航参考系。里程计的子坐标系和两个速度输出共用此约定。
+inline constexpr char kCommandFrame[] = "base_link";
 
 enum class ExecutorStatus : uint8_t {
     PUBLISHED,
@@ -17,32 +20,28 @@ enum class ExecutorStatus : uint8_t {
     TRAJECTORY_STALE,
     REFERENCE_FAILED,
     SOLVER_FAILED,
-    TERRAIN_BLOCKED,
+    MAP_UNAVAILABLE,
     DYNAMIC_BLOCKED,
 };
 
 struct ExecutorInput {
-    interfaces::msg::MpcPositionCommand::ConstSharedPtr trajectory;
+    TrajectoryPlan::ConstPtr plan;
     nav_msgs::msg::Odometry::ConstSharedPtr odom;
-    double spin_speed{};
-    double region_speed_limit{std::numeric_limits<double>::infinity()};
-    double region_acceleration_limit{std::numeric_limits<double>::infinity()};
     bool allow_motion{false};
-    bool follow_gimbal{false};
-    bool reverse_follow_heading{false}; // Face opposite the tangent, keep path velocity unchanged.
-    bool hold_translation{false};
-    std::optional<double> alignment_heading_odom;
     rclcpp::Time stamp;
+    ExecutionEnvironment environment;
 };
 
 struct ExecutorOutput {
-    geometry_msgs::msg::Twist command;
+    geometry_msgs::msg::Twist command; // kCommandFrame
     ExecutorStatus status{ExecutorStatus::WAITING_INPUT};
     // Secondary-reference diagnostics for field logs. These do not alter the
     // published Twist and are intentionally kept separate from the command.
+    double soft_obstacle_cost{0.0};
+    double soft_obstacle_min_distance{0.0};
+    int soft_obstacle_iterations{0};
     bool secondary_reference_applied{false};
     bool secondary_reference_solve_ok{true};
-    bool secondary_reference_narrow{false};
     double secondary_reference_max_angle_deg{0.0};
     double secondary_reference_min_time_scale{1.0};
     double secondary_reference_solve_ms{0.0};

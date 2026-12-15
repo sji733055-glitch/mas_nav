@@ -87,16 +87,15 @@ Eigen::Vector3d interpolateByArcLength(
   return path[idx0] + ratio * (path[idx1] - path[idx0]);
 }
 
-void publishOptimizedTrajectory(const traj_opt::Trajectory & opt_traj,
+interfaces::msg::MpcPositionCommand buildOptimizedTrajectory(const traj_opt::Trajectory & opt_traj,
   const traj_opt::Trajectory & yaw_traj,
-  const rclcpp::Publisher<interfaces::msg::MpcPositionCommand>::SharedPtr & pub,
   uint32_t & trajectory_id_counter,
   const std_msgs::msg::Header & header,
   int steps,
   double t_step)
 {
-  if (!pub || steps <= 0) {
-    return;
+  if (steps <= 0) {
+    return interfaces::msg::MpcPositionCommand{};
   }
 
   interfaces::msg::MpcPositionCommand traj_msg;
@@ -146,19 +145,18 @@ void publishOptimizedTrajectory(const traj_opt::Trajectory & opt_traj,
   }
 
   traj_msg.mpc_horizon = static_cast<uint32_t>(traj_msg.cmds.size());
-  pub->publish(traj_msg);
+  return traj_msg;
 }
 
-void publishBackupTrajectory(const traj_opt::Trajectory & backup_traj,
-  const rclcpp::Publisher<interfaces::msg::MpcPositionCommand>::SharedPtr & pub,
+interfaces::msg::MpcPositionCommand buildBackupTrajectory(const traj_opt::Trajectory & backup_traj,
   uint32_t & trajectory_id_counter,
   const std_msgs::msg::Header & header,
   int steps,
   double t_step,
   double fallback_yaw)
 {
-  if (!pub || steps <= 0) {
-    return;
+  if (steps <= 0) {
+    return interfaces::msg::MpcPositionCommand{};
   }
 
   interfaces::msg::MpcPositionCommand traj_msg;
@@ -217,15 +215,14 @@ void publishBackupTrajectory(const traj_opt::Trajectory & backup_traj,
   }
 
   traj_msg.mpc_horizon = static_cast<uint32_t>(traj_msg.cmds.size());
-  pub->publish(traj_msg);
+  return traj_msg;
 }
 
-void publishEscapeCommand(const geometry_msgs::msg::PoseStamped & current_pose,
+interfaces::msg::MpcPositionCommand buildEscapeCommand(const geometry_msgs::msg::PoseStamped & current_pose,
   const Eigen::Vector2d & escape_vel,
   double current_yaw,
-  const rclcpp::Publisher<interfaces::msg::MpcPositionCommand>::SharedPtr & pub,
   uint32_t & trajectory_id_counter,
-  const std_msgs::msg::Header & header)
+  const std_msgs::msg::Header & header, double sample_dt_s)
 {
   // const double escape_duration = 0.5;  // seconds
   // 1. 构造空间伪轨迹 (平滑匀加速脱困曲线)
@@ -259,7 +256,8 @@ void publishEscapeCommand(const geometry_msgs::msg::PoseStamped & current_pose,
   yaw_traj.start_WT = escape_traj.start_WT;
 
   // 3. 下发
-  publishOptimizedTrajectory(escape_traj, yaw_traj, pub, trajectory_id_counter, header, 10, 0.05);
+  return buildOptimizedTrajectory(escape_traj, yaw_traj, trajectory_id_counter, header,
+    static_cast<int>(std::ceil(0.5 / sample_dt_s)) + 1, sample_dt_s);
 }
 
 std::vector<Eigen::Vector3d> getSparseWaypoints(const std::vector<Eigen::Vector3d> & path,

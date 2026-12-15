@@ -1,6 +1,5 @@
 #include "mas2027_nav_executor/path_planner/trajectory/local_path_processor.hpp"
-#include "mas2027_nav_executor/common/environment/clearance_gate.hpp"
-#include "mas2027_nav_executor/common/environment/narrow_passage_geometry.hpp"
+#include "mas2027_nav_executor/common/clearance_gate.hpp"
 
 #include <algorithm>
 #include <array>
@@ -33,9 +32,6 @@ std::string classifySeedReject(const SeedRejectInfo& info, double start_clearanc
     double collision_dist, double near_field_slack) {
     if (!info.valid) {
         return "NONE";
-    }
-    if (info.terrain_blocked) {
-        return "TERRAIN";
     }
     if (info.length_limited) {
         // 否决的定义是"第一个净空不足点之前的可用段太短"，不是该点没有净空。
@@ -79,162 +75,16 @@ void LocalPathProcessor::updateLimits(double max_vel, double max_acc, double tra
     traj_goal_tolerance_ = traj_goal_tolerance;
 }
 
-void LocalPathProcessor::setNarrowPassage(bool enable, double minimum_clearance) {
-    narrow_passage_enable_ = enable && std::isfinite(minimum_clearance) && minimum_clearance > 0.0;
-    narrow_passage_clearance_ = narrow_passage_enable_ ? minimum_clearance : 0.0;
-}
-
 void LocalPathProcessor::setEscapeOptions(bool enable, double min_length, double buffer) {
     escape_enable_ = enable;
     escape_min_length_ = std::max(0.0, min_length);
     escape_buffer_ = std::max(0.0, buffer);
 }
 
-bool LocalPathProcessor::centerNarrowRoute(std::vector<Eigen::Vector3d>& path,
-    const Eigen::Vector3d& start, const std::shared_ptr<rog_map::MapQueryInterface>& query,
-    double start_clearance, bool start_clearance_ok,
-    const std::function<bool(const Eigen::Vector3d&, const Eigen::Vector3d&)>& terrain_segment_free)
-    const {
-    if (!narrow_passage_enable_ || narrow_passage_clearance_ <= 0.0 || !query ||
-        !start.allFinite() || path.size() < 2U || !std::isfinite(query->resolution()) ||
-        query->resolution() <= 0.0) {
-        return false;
-    }
-
-    // SMAC vertices are checked at cell centres; their connecting chords can
-    // run closer to one wall. Work at no more than one map cell per sample and
-    // keep the measured robot position and local endpoint fixed.
-    const double spacing = std::clamp(query->resolution(), 0.025, 0.05);
-    std::vector<Eigen::Vector3d> samples{start};
-    for (const auto& point : path) {
-        if (!point.allFinite())
-            return false;
-        const Eigen::Vector3d from = samples.back();
-        const double length = (point - from).head<2>().norm();
-        if (length <= 1.0e-6)
-            continue;
-        const int count = std::max(1, static_cast<int>(std::ceil(length / spacing)));
-        for (int step = 1; step <= count; ++step) {
-            samples.push_back(from + (static_cast<double>(step) / count) * (point - from));
-        }
-    }
-    if (samples.size() < 3U)
-        return false;
-
-    constexpr double kMaximumShift = 0.10;
-    constexpr double kShiftStep = 0.025;
-    constexpr double kMinimumGain = 0.005;
-    constexpr double kOffsetPenalty = 0.10;
-    std::vector<double> shifts(samples.size(), 0.0);
-    std::vector<Eigen::Vector2d> normals(samples.size(), Eigen::Vector2d::Zero());
-    for (size_t i = 1U; i + 1U < samples.size(); ++i) {
-        const Eigen::Vector2d delta = (samples[i + 1U] - samples[i - 1U]).head<2>();
-        if (delta.squaredNorm() <= 1.0e-12)
-            continue;
-        const Eigen::Vector2d tangent = delta.normalized();
-        const Eigen::Vector2d normal(-tangent.y(), tangent.x());
-        normals[i] = normal;
-        const auto center = query->query(samples[i]);
-        if (!center.ok || !std::isfinite(center.distance) ||
-            center.distance < narrow_passage_clearance_ - 0.08 ||
-            center.distance >= fullClearanceRequirement() ||
-            !mas2027_nav_executor::hasOpposingSideObstacles(
-                *query, samples[i].head<2>(), tangent, center.distance)) {
-            continue;
-        }
-        double best_score = center.distance;
-        double best_shift = 0.0;
-        for (int step = -4; step <= 4; ++step) {
-            const double shift = step * kShiftStep;
-            if (std::abs(shift) < 1.0e-9 || std::abs(shift) > kMaximumShift)
-                continue;
-            const Eigen::Vector2d moved = samples[i].head<2>() + shift * normal;
-            unsigned int mx = 0U, my = 0U;
-            if (!query->worldToMap(moved.x(), moved.y(), mx, my) || !query->isFree(mx, my)) {
-                continue;
-            }
-            const auto clearance = query->query(Eigen::Vector3d(moved.x(), moved.y(), 0.0));
-            if (!clearance.ok || !std::isfinite(clearance.distance))
-                continue;
-            const double score = clearance.distance - kOffsetPenalty * std::abs(shift);
-            if (score > best_score + kMinimumGain) {
-                best_score = score;
-                best_shift = shift;
-            }
-        }
-        shifts[i] = best_shift;
-    }
-
-    // At a corridor exit the bilateral test stops as soon as the walls end.
-    // Keep the last offset briefly in the open area so the route does not move
-    // back toward a wall while it is still inside the narrow section.
-    for (size_t i = 1U; i + 1U < samples.size(); ++i) {
-        if (std::abs(shifts[i]) >= 1.0e-3 || std::abs(shifts[i - 1U]) < 1.0e-3) {
-            continue;
-        }
-        const auto clearance = query->query(samples[i]);
-        if (!clearance.ok || !std::isfinite(clearance.distance) ||
-            clearance.distance < fullClearanceRequirement() + 0.10) {
-            continue;
-        }
-        const double step = 0.5 * (samples[i] - samples[i - 1U]).head<2>().norm();
-        shifts[i] = std::copysign(std::max(0.0, std::abs(shifts[i - 1U]) - step), shifts[i - 1U]);
-    }
-
-    // Rate-limit the lateral offset in both directions. This eases onto the
-    // ridge from the measured pose and returns to the unchanged local endpoint.
-    for (size_t i = 1U; i + 1U < shifts.size(); ++i) {
-        const double max_change = 0.5 * (samples[i] - samples[i - 1U]).head<2>().norm();
-        shifts[i] = std::clamp(shifts[i], shifts[i - 1U] - max_change, shifts[i - 1U] + max_change);
-    }
-    for (size_t i = shifts.size() - 2U; i > 0U; --i) {
-        const double max_change = 0.5 * (samples[i + 1U] - samples[i]).head<2>().norm();
-        shifts[i] = std::clamp(shifts[i], shifts[i + 1U] - max_change, shifts[i + 1U] + max_change);
-    }
-
-    std::vector<Eigen::Vector3d> centered = samples;
-    size_t moved_count = 0U;
-    double maximum_shift = 0.0;
-    for (size_t i = 1U; i + 1U < centered.size(); ++i) {
-        if (std::abs(shifts[i]) < 1.0e-3)
-            continue;
-        centered[i].head<2>() += shifts[i] * normals[i];
-        ++moved_count;
-        maximum_shift = std::max(maximum_shift, std::abs(shifts[i]));
-    }
-    if (moved_count == 0U)
-        return false;
-
-    // Only altered segments need rechecking here. The existing dense-route
-    // repair and final trajectory/command gates handle unrelated tight cells.
-    for (size_t i = 1U; i < centered.size(); ++i) {
-        if (std::abs(shifts[i - 1U]) < 1.0e-3 && std::abs(shifts[i]) < 1.0e-3)
-            continue;
-        SeedRejectInfo reject;
-        if (!segmentClear(query, centered[i - 1U], centered[i], start, start_clearance,
-                start_clearance_ok, terrain_segment_free, &reject, true, 0.0,
-                narrow_passage_clearance_)) {
-            RCLCPP_INFO_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-                "[MincoPlanner] Narrow centering candidate rejected at (%.2f, %.2f): "
-                "clearance %.3f m required %.3f m; keeping the original route.",
-                reject.point.x(), reject.point.y(), reject.clearance, reject.required);
-            return false;
-        }
-    }
-    path.assign(centered.begin() + 1U, centered.end());
-    RCLCPP_INFO_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-        "[MincoPlanner] Centered %zu two-sided narrow-route samples by at most "
-        "%.3f m "
-        "before MINCO; trajectory and command clearance gates remain active.",
-        moved_count, maximum_shift);
-    return true;
-}
-
 LocalPathSeed LocalPathProcessor::buildSeed(
     const std::vector<geometry_msgs::msg::PoseStamped>& global_path,
-    const geometry_msgs::msg::PoseStamped& current_pose, const PlannerModeContext& mode_context,
-    const std::function<bool(const Eigen::Vector3d&, const Eigen::Vector3d&)>& terrain_segment_free)
-    const {
+    const geometry_msgs::msg::PoseStamped& current_pose, const nav_grid::QueryPtr& query,
+    double margin, double sample_step) const {
     LocalPathSeed seed;
     if (global_path.empty()) {
         return seed;
@@ -245,10 +95,10 @@ LocalPathSeed LocalPathProcessor::buildSeed(
     Eigen::Vector3d cur_pos(current_pose.pose.position.x, current_pose.pose.position.y, 0.0);
 
     seed.dense_path = extractLocalPath(global_path, cur_pos);
-    const bool clip_ok = clipLocalPathByRogBoundary(seed.dense_path, mode_context);
+    const bool clip_ok = clipToLocalWindow(seed.dense_path, query, margin, sample_step);
     if (!clip_ok || seed.dense_path.size() < 2U) {
         RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-            "[MincoPlanner] Local seed path is outside ROGMap "
+            "[MincoPlanner] Local seed path is outside local map "
             "boundary or too short after clipping.");
         return seed;
     }
@@ -256,10 +106,9 @@ LocalPathSeed LocalPathProcessor::buildSeed(
         return seed;
     }
 
-    const auto query = mode_context.dynamicQuery();
     if (!query || query->resolution() <= 0.0) {
         RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-            "[MincoPlanner] ROGMap query is unavailable while "
+            "[MincoPlanner] local map query is unavailable while "
             "building the local seed.");
         return seed;
     }
@@ -268,63 +117,16 @@ LocalPathSeed LocalPathProcessor::buildSeed(
     const bool start_clearance_ok = start_query.ok && std::isfinite(start_query.distance);
     const double start_clearance = start_clearance_ok ? start_query.distance : 0.0;
 
-    seed.used_narrow_centering = centerNarrowRoute(
-        seed.dense_path, cur_pos, query, start_clearance, start_clearance_ok, terrain_segment_free);
-
     if (start_clearance_ok && start_clearance < 0.0) {
         unsigned int mx = 0, my = 0;
         const bool inside = query->worldToMap(cur_pos.x(), cur_pos.y(), mx, my);
         RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
             "[MincoPlanner] Negative start clearance: world=(%.3f,%.3f) "
             "clearance=%.3f "
-            "inside_map=%s cell=(%u,%u) cost=%u snapshot=%llu projection=%llu "
-            "mask=%llu field=%llu "
-            "field_age_ms=%.1f; inspect live cloud and projection at this position",
+            "inside_map=%s cell=(%u,%u) cost=%u revision=%llu",
             cur_pos.x(), cur_pos.y(), start_clearance, inside ? "true" : "false", mx, my,
             inside ? static_cast<unsigned int>(query->value(mx, my)) : 255U,
-            static_cast<unsigned long long>(start_query.snapshot_sequence),
-            static_cast<unsigned long long>(start_query.projection_sequence),
-            static_cast<unsigned long long>(start_query.mask_sequence),
-            static_cast<unsigned long long>(start_query.field_sequence), start_query.field_age_ms);
-    }
-
-    // The global search works on cell centers, but straight chords between its
-    // waypoints can cut inside the narrow hard floor even when every waypoint
-    // passes. Sample the whole reference before deciding whether to repair it.
-    // If no such route exists, the trajectory/command gates still reject any
-    // unsafe candidate.
-    bool dense_below_narrow_floor = false;
-    if (narrow_passage_enable_ && narrow_passage_clearance_ > 0.0 && start_clearance_ok) {
-        Eigen::Vector3d previous = cur_pos;
-        for (const auto& point : seed.dense_path) {
-            SeedRejectInfo reject;
-            if (!segmentClear(query, previous, point, cur_pos, start_clearance, start_clearance_ok,
-                    terrain_segment_free, &reject, true, 0.0, narrow_passage_clearance_)) {
-                dense_below_narrow_floor = reject.valid && reject.clearance_only;
-                break;
-            }
-            previous = point;
-        }
-    }
-    if (dense_below_narrow_floor) {
-        std::vector<Eigen::Vector3d> repaired;
-        if (searchDynamicDetour(cur_pos, seed.dense_path.back(), query, start_clearance,
-                start_clearance_ok, terrain_segment_free, repaired, nullptr, 0.0,
-                narrow_passage_clearance_)) {
-            seed.dense_path = std::move(repaired);
-            seed.used_narrow_clearance_repair = true;
-            RCLCPP_INFO_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-                "[MincoPlanner] Repaired a dense reference below "
-                "the %.3f m narrow floor "
-                "with a floor-aware local route.",
-                narrow_passage_clearance_);
-        } else {
-            RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-                "[MincoPlanner] No floor-aware route reaches the local endpoint at "
-                "%.3f m; "
-                "the trajectory gate will reject candidates below that floor.",
-                narrow_passage_clearance_);
-        }
+            static_cast<unsigned long long>(start_query.revision));
     }
 
     // 安全检查必须包含机器人实测位置：折线起点取最近栅格顶点，不一定等于机器人当前位置。
@@ -346,9 +148,6 @@ LocalPathSeed LocalPathProcessor::buildSeed(
         if (!info.valid) {
             return std::string("n/a");
         }
-        if (info.terrain_blocked) {
-            return std::string("terrain");
-        }
         char buffer[144];
         std::snprintf(buffer, sizeof(buffer), "(%.2f,%.2f) clear=%.3f req=%.3f arc=%.2f%s%s",
             info.point.x(), info.point.y(), info.clearance, info.required, info.arc_from_start,
@@ -356,20 +155,20 @@ LocalPathSeed LocalPathProcessor::buildSeed(
         return std::string(buffer);
     };
 
-    if (!pathClear(checked_path, cur_pos, query, start_clearance, start_clearance_ok,
-            terrain_segment_free, &dense_reject)) {
+    if (!pathClear(
+            checked_path, cur_pos, query, start_clearance, start_clearance_ok, &dense_reject)) {
         // 不管后续修复是否成功都要留下种子门的失败点：调用方与测试靠它区分净空否决与物理阻断。
         seed.dense_reject = dense_reject;
         std::vector<Eigen::Vector3d> repaired;
         if (searchDynamicDetour(cur_pos, seed.dense_path.back(), query, start_clearance,
-                start_clearance_ok, terrain_segment_free, repaired, &detour_reject)) {
+                start_clearance_ok, repaired, &detour_reject)) {
             seed.dense_path = std::move(repaired);
             seed.used_dynamic_detour = true;
             RCLCPP_INFO_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-                "[MincoPlanner] Repaired a ROGMap-blocked global "
+                "[MincoPlanner] Repaired a local map-blocked global "
                 "segment with a local grid-search detour.");
         } else if (buildSafeStoppingPrefix(cur_pos, seed.dense_path, query, start_clearance,
-                       start_clearance_ok, terrain_segment_free, repaired, &prefix_reject)) {
+                       start_clearance_ok, repaired, &prefix_reject)) {
             seed.dense_path = std::move(repaired);
             seed.stop_at_local_end = true;
             RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
@@ -377,7 +176,7 @@ LocalPathSeed LocalPathProcessor::buildSeed(
                 "obstacle; planning a safe stopping prefix.");
         } else if (escape_enable_ &&
                    buildEscapePrefix(cur_pos, seed.dense_path, query, start_clearance,
-                       start_clearance_ok, terrain_segment_free, repaired, &escape_reject)) {
+                       start_clearance_ok, repaired, &escape_reject)) {
             // 第四层兜底：障碍前不足 kMinimumStoppingPrefix + kStoppingBuffer = 0.45
             // m 时车已贴死，
             // 退化为长度不超过一个近场豁免半径的蠕行前缀，末速为零且不引入新的安全阈值。
@@ -423,38 +222,13 @@ LocalPathSeed LocalPathProcessor::buildSeed(
         (global_goal - seed.dense_path.back()).head<2>().norm() <= traj_goal_tolerance_;
     seed.sparse_waypoints =
         utils::getSparseWaypoints(seed.dense_path, max_vel_, max_acc_, seed.local_end_is_goal,
-            [this, &mode_context, &terrain_segment_free, &cur_pos, start_clearance,
-                start_clearance_ok](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
-                const bool enforce_sparse_clearance =
-                    narrow_passage_enable_ && narrow_passage_clearance_ > 0.0;
-                return segmentClear(mode_context.sparsifyQuery(), a, b, cur_pos, start_clearance,
-                    start_clearance_ok, terrain_segment_free, nullptr, enforce_sparse_clearance,
-                    0.0, enforce_sparse_clearance ? narrow_passage_clearance_ : 0.0);
+            [this, &query, &cur_pos, start_clearance, start_clearance_ok](
+                const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+                return segmentClear(query, a, b, cur_pos, start_clearance, start_clearance_ok);
             });
-    if (seed.sparse_waypoints.size() < 2U && narrow_passage_enable_ &&
-        narrow_passage_clearance_ > 0.0) {
-        // Enforcing the narrow floor on every sparse chord can reject even the
-        // point-by-point expansion when the dense grid path itself grazes 0.235 m
-        // between cell centers. That must not turn a usable seed into
-        // LOCAL_SEED_INVALID: keep the floor as an optimization, then let the
-        // hard trajectory/command gates remain the final authority.
-        seed.sparse_waypoints =
-            utils::getSparseWaypoints(seed.dense_path, max_vel_, max_acc_, seed.local_end_is_goal,
-                [this, &mode_context, &terrain_segment_free, &cur_pos, start_clearance,
-                    start_clearance_ok](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
-                    return segmentClear(mode_context.sparsifyQuery(), a, b, cur_pos,
-                        start_clearance, start_clearance_ok, terrain_segment_free);
-                });
-        RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-            "[MincoPlanner] Narrow sparse-clearance "
-            "simplification rejected the whole "
-            "seed; falling back to the unconstrained sparse path. "
-            "Trajectory/command "
-            "clearance gates remain active.");
-    }
-    seed.valid = seed.sparse_waypoints.size() >= 2U &&
-                 pathClear(seed.sparse_waypoints, cur_pos, query, start_clearance,
-                     start_clearance_ok, terrain_segment_free);
+    seed.valid =
+        seed.sparse_waypoints.size() >= 2U &&
+        pathClear(seed.sparse_waypoints, cur_pos, query, start_clearance, start_clearance_ok);
     if (clearance_detour_enabled_ && seed.valid && dense_reject.valid &&
         dense_reject.clearance_only && !seed.stop_at_local_end &&
         preferred_clearance_ > fullClearanceRequirement()) {
@@ -464,19 +238,17 @@ LocalPathSeed LocalPathProcessor::buildSeed(
         // original seed and let the unchanged trajectory check decide.
         std::vector<Eigen::Vector3d> wider_path;
         if (searchDynamicDetour(cur_pos, seed.dense_path.back(), query, start_clearance,
-                start_clearance_ok, terrain_segment_free, wider_path, nullptr,
-                preferred_clearance_)) {
+                start_clearance_ok, wider_path, nullptr, preferred_clearance_)) {
             auto wider_sparse =
                 utils::getSparseWaypoints(wider_path, max_vel_, max_acc_, seed.local_end_is_goal,
-                    [this, &mode_context, &terrain_segment_free, &cur_pos, start_clearance,
-                        start_clearance_ok](const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
-                        return segmentClear(mode_context.sparsifyQuery(), a, b, cur_pos,
-                            start_clearance, start_clearance_ok, terrain_segment_free, nullptr,
-                            true, preferred_clearance_);
+                    [this, &query, &cur_pos, start_clearance, start_clearance_ok](
+                        const Eigen::Vector3d& a, const Eigen::Vector3d& b) {
+                        return segmentClear(query, a, b, cur_pos, start_clearance,
+                            start_clearance_ok, nullptr, true, preferred_clearance_);
                     });
             if (wider_sparse.size() >= 2U && wider_sparse.size() <= 16U &&
                 pathClear(wider_sparse, cur_pos, query, start_clearance, start_clearance_ok,
-                    terrain_segment_free, nullptr, preferred_clearance_)) {
+                    nullptr, preferred_clearance_)) {
                 seed.dense_path = std::move(wider_path);
                 seed.sparse_waypoints = std::move(wider_sparse);
                 seed.used_dynamic_detour = true;
@@ -515,17 +287,15 @@ LocalPathSeed LocalPathProcessor::buildSeed(
     return seed;
 }
 
-bool LocalPathProcessor::segmentClear(const std::shared_ptr<rog_map::MapQueryInterface>& query,
-    const Eigen::Vector3d& from, const Eigen::Vector3d& to, const Eigen::Vector3d& planning_start,
-    double start_clearance, bool start_clearance_ok,
-    const std::function<bool(const Eigen::Vector3d&, const Eigen::Vector3d&)>& terrain_segment_free,
-    SeedRejectInfo* reject_info, bool enforce_clearance, double preferred_clearance,
-    double clearance_override) const {
+bool LocalPathProcessor::segmentClear(const nav_grid::QueryPtr& query, const Eigen::Vector3d& from,
+    const Eigen::Vector3d& to, const Eigen::Vector3d& planning_start, double start_clearance,
+    bool start_clearance_ok, SeedRejectInfo* reject_info, bool enforce_clearance,
+    double preferred_clearance) const {
     // 只记整条路径上最早的失败点（reject_info
     // 非空时写第一次）；例外的硬否决可覆盖"只差净空"。
     const auto note_reject = [reject_info, &planning_start](const Eigen::Vector3d& point,
                                  double clearance, double required, bool near_field_relaxed,
-                                 bool terrain_blocked, bool clearance_only) {
+                                 bool clearance_only) {
         if (reject_info == nullptr) {
             return;
         }
@@ -539,16 +309,11 @@ bool LocalPathProcessor::segmentClear(const std::shared_ptr<rog_map::MapQueryInt
         // 近场按"离规划起点的距离"划分，判读时需要该量判断此点是否落在近场内。
         reject_info->arc_from_start = (point - planning_start).head<2>().norm();
         reject_info->near_field_relaxed = near_field_relaxed;
-        reject_info->terrain_blocked = terrain_blocked;
         reject_info->clearance_only = clearance_only;
         reject_info->length_limited = false;
     };
     if (!query || query->resolution() <= 0.0 || !from.allFinite() || !to.allFinite()) {
-        note_reject(from, 0.0, fullClearanceRequirement(), false, false, false);
-        return false;
-    }
-    if (terrain_segment_free && !terrain_segment_free(from, to)) {
-        note_reject(from, 0.0, fullClearanceRequirement(), false, true, false);
+        note_reject(from, 0.0, fullClearanceRequirement(), false, false);
         return false;
     }
     const double length = (to - from).head<2>().norm();
@@ -560,27 +325,25 @@ bool LocalPathProcessor::segmentClear(const std::shared_ptr<rog_map::MapQueryInt
         unsigned int mx = 0U;
         unsigned int my = 0U;
         if (!query->worldToMap(point.x(), point.y(), mx, my) || !query->isFree(mx, my)) {
-            note_reject(point, 0.0, fullClearanceRequirement(), false, false, false);
+            note_reject(point, 0.0, fullClearanceRequirement(), false, false);
             return false;
         }
         const auto clearance = query->query(point);
         if (!clearance.ok || !std::isfinite(clearance.distance)) {
-            note_reject(point, 0.0, fullClearanceRequirement(), false, false, false);
+            note_reject(point, 0.0, fullClearanceRequirement(), false, false);
             return false;
         }
         // 净空是**轨迹**的属性而非折线的属性：MINCO
         // 的位置罚项会把轨迹推离障碍，用折线净空否决种子
-        // 等于要求种子先满足轨迹指标，避障能力作废；故硬否决只保留占据 / 地形 /
+        // 等于要求种子先满足轨迹指标，避障能力作废；故硬否决只保留占据 /
         // 查询无效。 净空不足仅记 clearance_only
         // 后继续采样，净空要求仍由发布前整条轨迹检查、
         // 执行前指令门两道硬门把关，此处没有放松。
-        double required =
-            clearance_override > 0.0 ? clearance_override : fullClearanceRequirement();
+        double required = fullClearanceRequirement();
         bool relaxed = false;
         if (start_clearance_ok && start_clearance < collision_dist_ &&
             (point - planning_start).head<2>().norm() <= collision_dist_) {
-            // 近场只要求“不比现在更差”，但不能比 override 地板更严；否则窄道内
-            // 稀疏化会把起点附近的合法短段全部拒掉。
+            // 起点附近只要求“不比当前实测净空更差”，便于从贴障位置脱离。
             required = std::min(required, std::max(0.0, start_clearance - kNearFieldSlack));
             relaxed = true;
         } else if (preferred_clearance > 0.0 &&
@@ -588,7 +351,7 @@ bool LocalPathProcessor::segmentClear(const std::shared_ptr<rog_map::MapQueryInt
             required = std::max(required, preferred_clearance);
         }
         if (clearance.distance + mas2027_nav_executor::kClearanceComparisonTolerance < required) {
-            note_reject(point, clearance.distance, required, relaxed, false, true);
+            note_reject(point, clearance.distance, required, relaxed, true);
             // 停车/脱困前缀要在这里停下：前缀末端就是"车要停在哪"，它本身必须满足净空。
             if (enforce_clearance) {
                 return false;
@@ -599,18 +362,14 @@ bool LocalPathProcessor::segmentClear(const std::shared_ptr<rog_map::MapQueryInt
 }
 
 bool LocalPathProcessor::pathClear(const std::vector<Eigen::Vector3d>& path,
-    const Eigen::Vector3d& planning_start, const std::shared_ptr<rog_map::MapQueryInterface>& query,
-    double start_clearance, bool start_clearance_ok,
-    const std::function<bool(const Eigen::Vector3d&, const Eigen::Vector3d&)>& terrain_segment_free,
-    SeedRejectInfo* reject_info, double preferred_clearance, double hard_clearance_floor) const {
+    const Eigen::Vector3d& planning_start, const nav_grid::QueryPtr& query, double start_clearance,
+    bool start_clearance_ok, SeedRejectInfo* reject_info, double preferred_clearance) const {
     if (path.size() < 2U) {
         return false;
     }
     for (size_t i = 1U; i < path.size(); ++i) {
         if (!segmentClear(query, path[i - 1U], path[i], planning_start, start_clearance,
-                start_clearance_ok, terrain_segment_free, reject_info,
-                preferred_clearance > 0.0 || hard_clearance_floor > 0.0, preferred_clearance,
-                hard_clearance_floor)) {
+                start_clearance_ok, reject_info, preferred_clearance > 0.0, preferred_clearance)) {
             return false;
         }
     }
@@ -618,11 +377,9 @@ bool LocalPathProcessor::pathClear(const std::vector<Eigen::Vector3d>& path,
 }
 
 bool LocalPathProcessor::searchDynamicDetour(const Eigen::Vector3d& start,
-    const Eigen::Vector3d& goal, const std::shared_ptr<rog_map::MapQueryInterface>& query,
-    double start_clearance, bool start_clearance_ok,
-    const std::function<bool(const Eigen::Vector3d&, const Eigen::Vector3d&)>& terrain_segment_free,
-    std::vector<Eigen::Vector3d>& detour, SeedRejectInfo* reject_info, double preferred_clearance,
-    double hard_clearance_floor) const {
+    const Eigen::Vector3d& goal, const nav_grid::QueryPtr& query, double start_clearance,
+    bool start_clearance_ok, std::vector<Eigen::Vector3d>& detour, SeedRejectInfo* reject_info,
+    double preferred_clearance) const {
     detour.clear();
     if (!query || query->sizeX() == 0U || query->sizeY() == 0U) {
         return false;
@@ -659,12 +416,8 @@ bool LocalPathProcessor::searchDynamicDetour(const Eigen::Vector3d& start,
             const auto result = query->query(point);
             // 必须与种子门/轨迹门用同一有效阈值，否则绕行会拒绝轨迹门接受的窄处而误报"无路可绕"。
             double required = fullClearanceRequirement();
-            if (hard_clearance_floor > 0.0) {
-                // Narrow repair asks for the hard floor everywhere; the trajectory and
-                // command gates still enforce that same floor point by point.
-                required = hard_clearance_floor;
-            } else if (start_clearance_ok && start_clearance < collision_dist_ &&
-                       (point - start).head<2>().norm() <= collision_dist_) {
+            if (start_clearance_ok && start_clearance < collision_dist_ &&
+                (point - start).head<2>().norm() <= collision_dist_) {
                 required = std::max(0.0, start_clearance - kNearFieldSlack);
             } else if (preferred_clearance > 0.0 &&
                        (point - start).head<2>().norm() > collision_dist_) {
@@ -689,9 +442,8 @@ bool LocalPathProcessor::searchDynamicDetour(const Eigen::Vector3d& start,
         // The local endpoint can lie away from its cell center. If that measured
         // point passes the same continuous gate, allow the target cell only as an
         // endpoint; incoming edges are checked against the actual goal below.
-        if (!query->isFree(gx, gy) ||
-            !segmentClear(query, goal, goal, start, start_clearance, start_clearance_ok,
-                terrain_segment_free, nullptr, true, preferred_clearance, hard_clearance_floor)) {
+        if (!query->isFree(gx, gy) || !segmentClear(query, goal, goal, start, start_clearance,
+                                          start_clearance_ok, nullptr, true, preferred_clearance)) {
             return false;
         }
         traversable[index(gx, gy)] = 1;
@@ -724,7 +476,7 @@ bool LocalPathProcessor::searchDynamicDetour(const Eigen::Vector3d& start,
         // The optional clearance improvement must not monopolize a replan cycle.
         // The original seed remains available if the preferred corridor is costly
         // or impossible to find; normal obstacle detours keep their old behavior.
-        if ((preferred_clearance > 0.0 || hard_clearance_floor > 0.0) && ++expanded > 8000U) {
+        if ((preferred_clearance > 0.0) && ++expanded > 8000U) {
             return false;
         }
         closed[current] = 1U;
@@ -756,17 +508,14 @@ bool LocalPathProcessor::searchDynamicDetour(const Eigen::Vector3d& start,
             }
             const size_t next = index(nx, ny);
             const Eigen::Vector3d to = next == target ? goal : cellPoint(nx, ny);
-            if (preferred_clearance > 0.0 || hard_clearance_floor > 0.0) {
+            if (preferred_clearance > 0.0) {
                 // Safe cell centers do not imply a safe chord between them. Reject a
                 // low-clearance edge here so A* can explore another route instead of
                 // returning the shortest route and discarding it at pathClear().
                 if (!segmentClear(query, from, to, start, start_clearance, start_clearance_ok,
-                        terrain_segment_free, nullptr, true, preferred_clearance,
-                        hard_clearance_floor)) {
+                        nullptr, true, preferred_clearance)) {
                     continue;
                 }
-            } else if (terrain_segment_free && !terrain_segment_free(from, to)) {
-                continue;
             }
             const double step_cost = dx != 0 && dy != 0 ? 1.4142135623730951 : 1.0;
             const double tentative = g_score[current] + step_cost;
@@ -780,8 +529,8 @@ bool LocalPathProcessor::searchDynamicDetour(const Eigen::Vector3d& start,
     }
     if (source == target) {
         detour = {start, goal};
-        return pathClear(detour, start, query, start_clearance, start_clearance_ok,
-            terrain_segment_free, reject_info, preferred_clearance, hard_clearance_floor);
+        return pathClear(detour, start, query, start_clearance, start_clearance_ok, reject_info,
+            preferred_clearance);
     }
     if (source != target && parent[target] < 0) {
         return false;
@@ -803,40 +552,32 @@ bool LocalPathProcessor::searchDynamicDetour(const Eigen::Vector3d& start,
     detour.assign(reversed.rbegin(), reversed.rend());
     detour.front() = start;
     detour.back() = goal;
-    return pathClear(detour, start, query, start_clearance, start_clearance_ok,
-        terrain_segment_free, reject_info, preferred_clearance, hard_clearance_floor);
+    return pathClear(detour, start, query, start_clearance, start_clearance_ok, reject_info,
+        preferred_clearance);
 }
 
 bool LocalPathProcessor::buildSafeStoppingPrefix(const Eigen::Vector3d& start,
-    const std::vector<Eigen::Vector3d>& path,
-    const std::shared_ptr<rog_map::MapQueryInterface>& query, double start_clearance,
-    bool start_clearance_ok,
-    const std::function<bool(const Eigen::Vector3d&, const Eigen::Vector3d&)>& terrain_segment_free,
-    std::vector<Eigen::Vector3d>& prefix, SeedRejectInfo* reject_info) const {
+    const std::vector<Eigen::Vector3d>& path, const nav_grid::QueryPtr& query,
+    double start_clearance, bool start_clearance_ok, std::vector<Eigen::Vector3d>& prefix,
+    SeedRejectInfo* reject_info) const {
     return buildStoppingPrefixCore(start, path, query, start_clearance, start_clearance_ok,
-        terrain_segment_free, kStoppingBuffer, kMinimumStoppingPrefix, 0.0, prefix, reject_info);
+        kStoppingBuffer, kMinimumStoppingPrefix, 0.0, prefix, reject_info);
 }
 
 bool LocalPathProcessor::buildEscapePrefix(const Eigen::Vector3d& start,
-    const std::vector<Eigen::Vector3d>& path,
-    const std::shared_ptr<rog_map::MapQueryInterface>& query, double start_clearance,
-    bool start_clearance_ok,
-    const std::function<bool(const Eigen::Vector3d&, const Eigen::Vector3d&)>& terrain_segment_free,
-    std::vector<Eigen::Vector3d>& prefix, SeedRejectInfo* reject_info) const {
+    const std::vector<Eigen::Vector3d>& path, const nav_grid::QueryPtr& query,
+    double start_clearance, bool start_clearance_ok, std::vector<Eigen::Vector3d>& prefix,
+    SeedRejectInfo* reject_info) const {
     // 长度上限刻意取
     // collision_dist：整段落在近场豁免半径内，故不放宽安全阈值也不会被校验否掉。
     return buildStoppingPrefixCore(start, path, query, start_clearance, start_clearance_ok,
-        terrain_segment_free, escape_buffer_, escape_min_length_, collision_dist_, prefix,
-        reject_info);
+        escape_buffer_, escape_min_length_, collision_dist_, prefix, reject_info);
 }
 
 bool LocalPathProcessor::buildStoppingPrefixCore(const Eigen::Vector3d& start,
-    const std::vector<Eigen::Vector3d>& path,
-    const std::shared_ptr<rog_map::MapQueryInterface>& query, double start_clearance,
-    bool start_clearance_ok,
-    const std::function<bool(const Eigen::Vector3d&, const Eigen::Vector3d&)>& terrain_segment_free,
-    double buffer, double min_length, double max_length, std::vector<Eigen::Vector3d>& prefix,
-    SeedRejectInfo* reject_info) const {
+    const std::vector<Eigen::Vector3d>& path, const nav_grid::QueryPtr& query,
+    double start_clearance, bool start_clearance_ok, double buffer, double min_length,
+    double max_length, std::vector<Eigen::Vector3d>& prefix, SeedRejectInfo* reject_info) const {
     prefix.clear();
     prefix.push_back(start);
     const double sample_step = std::max(0.02, 0.5 * query->resolution());
@@ -855,7 +596,7 @@ bool LocalPathProcessor::buildStoppingPrefixCore(const Eigen::Vector3d& start,
                 previous +
                 (static_cast<double>(i) / static_cast<double>(count)) * (target - previous);
             if (!segmentClear(query, samples.back(), point, start, start_clearance,
-                    start_clearance_ok, terrain_segment_free, reject_info,
+                    start_clearance_ok, reject_info,
                     /*enforce_clearance=*/true)) {
                 double safe_length = 0.0;
                 for (size_t k = 1U; k < samples.size(); ++k) {
@@ -882,8 +623,8 @@ bool LocalPathProcessor::buildStoppingPrefixCore(const Eigen::Vector3d& start,
                         const double ratio =
                             segment > 1e-9 ? (target_length - accumulated) / segment : 0.0;
                         prefix.push_back(samples[k - 1U] + ratio * (samples[k] - samples[k - 1U]));
-                        return pathClear(prefix, start, query, start_clearance, start_clearance_ok,
-                            terrain_segment_free, reject_info);
+                        return pathClear(
+                            prefix, start, query, start_clearance, start_clearance_ok, reject_info);
                     }
                     prefix.push_back(samples[k]);
                     accumulated += segment;
@@ -944,18 +685,16 @@ std::vector<Eigen::Vector3d> LocalPathProcessor::extractLocalPath(
     return local_segment;
 }
 
-bool LocalPathProcessor::clipLocalPathByRogBoundary(
-    std::vector<Eigen::Vector3d>& path, const PlannerModeContext& mode_context) const {
+bool LocalPathProcessor::clipToLocalWindow(std::vector<Eigen::Vector3d>& path,
+    const nav_grid::QueryPtr& query, double margin, double sample_step) const {
     if (path.empty()) {
         return false;
     }
 
-    const auto query = mode_context.dynamicQuery();
     if (!query) {
         return false;
     }
 
-    const double margin = mode_context.explorationBoundaryMargin();
     const int margin_cells =
         std::max(0, static_cast<int>(std::ceil(margin / std::max(1e-6, query->resolution()))));
     const int max_x = static_cast<int>(query->sizeX());
@@ -964,7 +703,6 @@ bool LocalPathProcessor::clipLocalPathByRogBoundary(
         return false;
     }
 
-    const double sample_step = mode_context.explorationBoundarySampleStep();
     const double step = std::max(query->resolution(), std::max(1e-3, sample_step));
 
     auto inside_boundary = [&query, margin_cells, max_x, max_y](const Eigen::Vector3d& p) {
@@ -1037,14 +775,14 @@ bool LocalPathProcessor::clipLocalPathByRogBoundary(
         if ((second - clamped.front()).head<2>().norm() < 0.05) {
             path.clear();
             RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-                "[MincoPlanner] Local seed path outside ROGMap; "
+                "[MincoPlanner] Local seed path outside local map; "
                 "clamp degenerated, reject seed.");
             return false;
         }
         clamped.push_back(second);
         path.swap(clamped);
         RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-            "[MincoPlanner] Local seed path outside ROGMap; "
+            "[MincoPlanner] Local seed path outside local map; "
             "clamped onto inner boundary.");
         return true;
     }

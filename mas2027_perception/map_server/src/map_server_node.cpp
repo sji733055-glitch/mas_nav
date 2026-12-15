@@ -1,168 +1,218 @@
-#include <map_server/map_server_node.hpp>
+#include "map_server_node.hpp"
+#include <ament_index_cpp/get_package_share_directory.hpp>
 
+#include <cstddef>
+#include <filesystem>
+#include <functional>
+#include <iterator>
+#include <random>
 #include <algorithm>
 #include <cmath>
-#include <filesystem>
-#include <sstream>
-#include <stdexcept>
-
-#include <opencv2/imgcodecs.hpp>
-#include <yaml-cpp/yaml.h>
-
+#include <exception>
+#include <Eigen/Geometry>
+#include <pcl_conversions/pcl_conversions.h>
 namespace map_server {
-
 namespace {
-
-struct OccupancyMapMetadata {
-    double resolution;
-    double origin_x;
-    double origin_y;
-    int width;
-    int height;
-};
-
-OccupancyMapMetadata load_occupancy_map_metadata(const std::string& yaml_path) {
-    if (yaml_path.empty()) {
-        throw std::invalid_argument("map_yaml_path must point to a Nav2 occupancy-map YAML");
-    }
-
-    const YAML::Node document = YAML::LoadFile(yaml_path);
-    const YAML::Node origin = document["origin"];
-    if (!origin || !origin.IsSequence() || origin.size() != 3) {
-        throw std::runtime_error(yaml_path + ": origin must be [x, y, yaw]");
-    }
-
-    OccupancyMapMetadata metadata{};
-    metadata.resolution = document["resolution"].as<double>();
-    metadata.origin_x = origin[0].as<double>();
-    metadata.origin_y = origin[1].as<double>();
-    const double origin_yaw = origin[2].as<double>();
-    if (!std::isfinite(metadata.resolution) || metadata.resolution <= 0.0) {
-        throw std::runtime_error(yaml_path + ": resolution must be finite and positive");
-    }
-    if (!std::isfinite(metadata.origin_x) || !std::isfinite(metadata.origin_y) ||
-        !std::isfinite(origin_yaw)) {
-        throw std::runtime_error(yaml_path + ": origin values must be finite");
-    }
-    if (std::abs(origin_yaw) > 1e-9) {
-        throw std::runtime_error(
-            yaml_path +
-            ": non-zero origin yaw is unsupported; rotate all exported map products first");
-    }
-
-    const YAML::Node image_node = document["image"];
-    if (!image_node || !image_node.IsScalar()) {
-        throw std::runtime_error(yaml_path + ": image must name the matching PGM file");
-    }
-    std::filesystem::path image_path(image_node.as<std::string>());
-    if (image_path.is_relative()) {
-        image_path = std::filesystem::path(yaml_path).parent_path() / image_path;
-    }
-    const cv::Mat image = cv::imread(image_path.string(), cv::IMREAD_GRAYSCALE);
-    if (image.empty()) {
-        throw std::runtime_error("failed to load occupancy image: " + image_path.string());
-    }
-    metadata.width = image.cols;
-    metadata.height = image.rows;
-    return metadata;
+// 绝对时间先换算到整数纳秒，避免在秒制浮点数相减时丢掉边界和相邻时间戳。
+std::int64_t stampNs(const builtin_interfaces::msg::Time& stamp) {
+    if (stamp.sec < 0 || stamp.nanosec >= 1'000'000'000U)
+        return 0;
+    return static_cast<std::int64_t>(stamp.sec) * 1'000'000'000LL + stamp.nanosec;
 }
-
-void validate_matching_maps(const OccupancyMapMetadata& metadata,
-    const map_utils::NavigationMapData& terrain, const std::string& yaml_path,
-    const std::string& terrain_path) {
-    constexpr double resolution_tolerance = 1e-9;
-    if (metadata.width != terrain.width || metadata.height != terrain.height) {
-        std::ostringstream message;
-        message << "map size mismatch: " << yaml_path << " references " << metadata.width << 'x'
-                << metadata.height << ", but " << terrain_path << " is " << terrain.width << 'x'
-                << terrain.height;
-        throw std::runtime_error(message.str());
-    }
-    if (std::abs(metadata.resolution - terrain.resolution) > resolution_tolerance) {
-        std::ostringstream message;
-        message << "map resolution mismatch: " << yaml_path << " uses " << metadata.resolution
-                << " m/px, but " << terrain_path << " uses " << terrain.resolution << " m/px";
-        throw std::runtime_error(message.str());
-    }
-}
-
 } // namespace
 
 MapServerNode::MapServerNode(const rclcpp::NodeOptions& options) : Node("map_server", options) {
-    const auto terrain_path = declare_parameter<std::string>("terrain_map_path", "");
-    const auto yaml_path = declare_parameter<std::string>("map_yaml_path", "");
-    frame_id_ = declare_parameter<std::string>("frame_id", "map");
+    //加载参数
+    global_cfg_.loadFromRosNode(this, "global_map");
+    //创建全局地图
+    load_nav_map();
 
-    map_utils::MapInflationParams inflation;
-    inflation.full_cost_radius_m = declare_parameter<double>("full_cost_radius_m", 0.0);
-    inflation.cutoff_radius_m = declare_parameter<double>("cutoff_radius_m", 0.25);
-    inflation.decay_rate_per_m = declare_parameter<double>("decay_rate_per_m", 8.0);
-    if (terrain_path.empty()) {
-        throw std::invalid_argument("terrain_map_path must point to a converted msgpack map");
+    std::mt19937_64 generator{std::random_device{}()};
+    global_source_id_ = generator();
+
+    global_map_pub_ = create_publisher<map_server::msg::GridMap>(
+        global_cfg_.map_pub_topic, rclcpp::QoS(1).reliable().transient_local());
+
+    //加载参数
+    local_cfg_.loadFromRosNode(this, "local_map");
+    local_source_id_ = generator();
+    local_map_pub_ = create_publisher<map_server::msg::GridMap>(
+        local_cfg_.map_pub_topic, rclcpp::QoS(1).reliable().transient_local());
+    //创建局部地图类
+    local_map_ = std::make_unique<map_data::LocalMap>();
+    //初始化局部地图
+    local_map_->initLocalMap(local_cfg_);
+    //创建订阅者与回调
+    odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(local_cfg_.odom_topic,
+        rclcpp::SensorDataQoS().keep_last(100),
+        std::bind(&MapServerNode::odomCallback, this, std::placeholders::_1));
+
+    cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(local_cfg_.cloud_topic,
+        rclcpp::SensorDataQoS().keep_last(1),
+        std::bind(&MapServerNode::cloudCallback, this, std::placeholders::_1));
+
+    // 初始化完成后只发布一次，Transient Local 为后加入的订阅者保留静态地图。
+    publishGlobalMap();
+}
+
+void MapServerNode::load_nav_map() {
+    auto path = std::filesystem::path(global_cfg_.nav_map_path);
+    if (path.is_relative())
+        path = std::filesystem::path(ament_index_cpp::get_package_share_directory("map_server")) /
+               path;
+    const auto filename = path.lexically_normal().string();
+    global_map_ = std::make_unique<map_data::GlobalMap>(filename);
+    global_map_load_time_ = now();
+    const auto& geometry = global_map_->grid();
+    RCLCPP_INFO(get_logger(), "Loaded %dx%d msgpack map at %.3f m/cell, origin=(%.6f, %.6f): %s",
+        geometry.width(), geometry.height(), geometry.resolution(), geometry.originX(),
+        geometry.originY(), filename.c_str());
+}
+
+void MapServerNode::publishGlobalMap() const {
+    const auto& geometry = global_map_->grid();
+
+    map_server::msg::GridMap message;
+
+    message.header.frame_id = global_cfg_.frame_id;
+    message.header.stamp = global_map_load_time_;
+
+    message.source_id = global_source_id_;
+    message.revision = 1; // 当前静态地图仅加载一次。
+
+    message.width = static_cast<uint32_t>(geometry.width());
+    message.height = static_cast<uint32_t>(geometry.height());
+    message.resolution = geometry.resolution();
+
+    message.origin_x = geometry.originX();
+    message.origin_y = geometry.originY();
+    message.origin_theta = 0.0; // 当前只支持轴对齐地图。
+
+    message.occupancy = global_map_->occupancy();
+    message.esdf_m = global_map_->esdf().distances();
+    message.terrain_labels = global_map_->terrainLabels();
+
+    global_map_pub_->publish(message);
+}
+
+void MapServerNode::publishLocalMap(const rclcpp::Time& stamp) {
+    const auto& geometry = local_map_->grid();
+
+    map_server::msg::GridMap message;
+    message.header.frame_id = local_cfg_.frame_id;
+    // 保留观测时间，避免将旧地图标记为新观测。
+    message.header.stamp = stamp;
+    message.source_id = local_source_id_;
+    message.revision = ++local_revision_;
+    message.width = static_cast<uint32_t>(geometry.width());
+    message.height = static_cast<uint32_t>(geometry.height());
+    message.resolution = geometry.resolution();
+    message.origin_x = geometry.originX();
+    message.origin_y = geometry.originY();
+    message.origin_theta = 0.0;
+    message.occupancy = local_map_->occupancy();
+    message.esdf_m = local_map_->esdf().distances();
+    // 局部投影只提供占据分类，terrain_labels 留空。
+    local_map_pub_->publish(message);
+}
+
+void MapServerNode::odomCallback(nav_msgs::msg::Odometry::ConstSharedPtr msg) {
+    if (msg->header.frame_id != local_cfg_.frame_id ||
+        msg->child_frame_id != local_cfg_.base_frame) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "Unexpected odometry frames: %s -> %s", msg->header.frame_id.c_str(),
+            msg->child_frame_id.c_str());
+        return;
     }
-    maps_ = map_utils::load_navigation_maps(terrain_path, inflation);
-    const auto metadata = load_occupancy_map_metadata(yaml_path);
-    validate_matching_maps(metadata, maps_, yaml_path, terrain_path);
+    //提取时间戳与位姿信息
+    const auto stamp = stampNs(msg->header.stamp);
+    const auto& pose = msg->pose.pose;
 
-    cost_grid_ = to_occupancy_grid(maps_.cost_map, maps_.width, maps_.height, maps_.resolution,
-        metadata.origin_x, metadata.origin_y, frame_id_);
-    terrain_label_image_ = to_image(maps_.terrain_label_map, "mono8", frame_id_, now());
-    uphill_image_ = to_image(maps_.uphill_map, "32FC2", frame_id_, now());
-    const auto map_qos = rclcpp::QoS(1).reliable().transient_local();
-    cost_pub_ = create_publisher<nav_msgs::msg::OccupancyGrid>("cost_map", map_qos);
-    terrain_label_pub_ = create_publisher<sensor_msgs::msg::Image>("terrain_label_map", map_qos);
-    uphill_pub_ = create_publisher<sensor_msgs::msg::Image>("terrain_uphill_map", map_qos);
-    // Transient-local durability retains the static maps for late subscribers.
-    // Their content changes only when a new map is loaded at startup.
-    publish_maps();
-    RCLCPP_INFO(get_logger(),
-        "loaded %dx%d static terrain map at %.3f m/px, origin=(%.6f, %.6f) from %s", maps_.width,
-        maps_.height, maps_.resolution, metadata.origin_x, metadata.origin_y, yaml_path.c_str());
-}
+    const map_data::Vec3f position(pose.position.x, pose.position.y, pose.position.z);
+    const Eigen::Quaterniond rotation(
+        pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z);
 
-void MapServerNode::publish_maps() {
-    const auto stamp = now();
-    cost_grid_.header.stamp = stamp;
-    terrain_label_image_.header.stamp = stamp;
-    uphill_image_.header.stamp = stamp;
-    cost_pub_->publish(cost_grid_);
-    terrain_label_pub_->publish(terrain_label_image_);
-    uphill_pub_->publish(uphill_image_);
-}
-
-nav_msgs::msg::OccupancyGrid MapServerNode::to_occupancy_grid(const cv::Mat& map, const int width,
-    const int height, const double resolution, const double origin_x, const double origin_y,
-    const std::string& frame_id) {
-    nav_msgs::msg::OccupancyGrid result;
-    result.header.frame_id = frame_id;
-    result.info.width = static_cast<uint32_t>(width);
-    result.info.height = static_cast<uint32_t>(height);
-    result.info.resolution = static_cast<float>(resolution);
-    result.info.origin.position.x = origin_x;
-    result.info.origin.position.y = origin_y;
-    result.info.origin.orientation.w = 1.0;
-    result.data.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
-    for (size_t i = 0; i < result.data.size(); ++i) {
-        result.data[i] =
-            static_cast<int8_t>(std::min(100, (static_cast<int>(map.data[i]) * 100) / 255));
+    if (stamp <= 0 || !position.allFinite() || !rotation.coeffs().allFinite() ||
+        !std::isfinite(rotation.norm()) || rotation.norm() < 1e-6) {
+        return;
     }
-    return result;
+
+    // 缓存中的时间戳保持递增。
+    if (!odom_buffer_.empty() &&
+        stamp <= stampNs(odom_buffer_.back()->header.stamp)) {
+        return;
+    }
+
+    odom_buffer_.push_back(msg);
+    while (odom_buffer_.size() > static_cast<std::size_t>(local_cfg_.odom_buffer_size)) {
+        odom_buffer_.pop_front();
+    }
 }
 
-sensor_msgs::msg::Image MapServerNode::to_image(const cv::Mat& map, const std::string& encoding,
-    const std::string& frame_id, const rclcpp::Time& stamp) {
-    sensor_msgs::msg::Image result;
-    result.header.stamp = stamp;
-    result.header.frame_id = frame_id;
-    result.height = static_cast<uint32_t>(map.rows);
-    result.width = static_cast<uint32_t>(map.cols);
-    result.encoding = encoding;
-    result.is_bigendian = false;
-    result.step = static_cast<uint32_t>(map.step);
-    result.data.assign(map.datastart, map.dataend);
-    return result;
-}
+void MapServerNode::cloudCallback(sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
+    if (odom_buffer_.empty() || msg->data.empty()) {
+        return;
+    }
 
+    // 当前输入要求是 LIO 已经转换到 odom 的完整点云。
+    if (msg->header.frame_id != local_cfg_.frame_id) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Cloud frame is '%s', expected '%s'",
+            msg->header.frame_id.c_str(), local_cfg_.frame_id.c_str());
+        return;
+    }
+    const auto cloud_stamp = stampNs(msg->header.stamp);
+    if (cloud_stamp <= last_cloud_stamp_ns_) {
+        return;
+    }
+
+    // 缓存按时间递增，只需比较观测时刻两侧的里程计。距离相同优先选择较早一帧。
+    auto matched = std::lower_bound(odom_buffer_.begin(), odom_buffer_.end(), cloud_stamp,
+        [](const auto& odom, std::int64_t stamp) { return stampNs(odom->header.stamp) < stamp; });
+    const auto difference = [cloud_stamp](const auto& odom) {
+        return std::abs(stampNs(odom->header.stamp) - cloud_stamp);
+    };
+    if (matched != odom_buffer_.begin() &&
+        (matched == odom_buffer_.end() || difference(*std::prev(matched)) <= difference(*matched))) {
+        --matched;
+    }
+    const double time_diff_s = static_cast<double>(difference(*matched)) / 1.0e9;
+    if (time_diff_s > local_cfg_.odom_max_time_diff_s) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "Skip cloud: nearest odometry differs by %.9f s (limit %.9f s)",
+            time_diff_s, local_cfg_.odom_max_time_diff_s);
+        return;
+    }
+
+    const auto& pose = (*matched)->pose.pose;
+    const map_data::Vec3f map_center(pose.position.x, pose.position.y, pose.position.z);
+
+    Eigen::Quaterniond rotation(
+        pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z);
+    rotation.normalize();
+
+    // 雷达原点 = 底盘位置 + 旋转到 odom 的安装偏移。
+    const map_data::Vec3f sensor_pos = map_center + rotation * local_cfg_.sensor_offset;
+
+    PointCloud cloud;
+    try {
+        pcl::fromROSMsg(*msg, cloud);
+    } catch (const std::exception& error) {
+        RCLCPP_WARN(get_logger(), "Cloud conversion failed: %s", error.what());
+        return;
+    }
+
+    if (cloud.empty()) {
+        return;
+    }
+
+    // 点云已经在 odom 中，不再对点云施加底盘位姿变换。
+    const bool has_updates = local_map_->updateLocalMap(cloud, sensor_pos, map_center);
+    // 点云去重独立于地图发布，只有有效观测才能推进地图时间戳和版本。
+    last_cloud_stamp_ns_ = cloud_stamp;
+    if (has_updates) {
+        publishLocalMap(msg->header.stamp);
+    }
+}
 } // namespace map_server
 
 #include <rclcpp_components/register_node_macro.hpp>

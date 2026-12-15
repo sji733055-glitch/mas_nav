@@ -7,7 +7,7 @@
 
 #include "mas2027_nav_executor/path_executor/mpc/mpc_types.hpp"
 
-namespace minco_controller {
+namespace mas2027_nav_executor {
 
 // 纯 C++ MPC 求解器：不依赖 ROS，仅依赖 Eigen 与 qpOASES。
 class MpcSolver {
@@ -17,13 +17,23 @@ public:
     void setConfig(const MPCConfig& config);
 
     // @brief 求解一次 MPC。
-    // @param curr 当前状态 (map)
-    // @param ref_traj 参考轨迹 (horizon 个点，若不足由插件层补齐)
-    // @param out_u 输出控制 (map)
+    // @param curr 当前状态 (odom)
+    // @param ref_traj 由 ReferenceGenerator 采样的 horizon 个参考点
+    // @param out_u 输出控制 (odom)
     // @param out_pred (可选) 输出预测轨迹
     // @return 是否求解成功
     bool solve(const State& curr, const std::vector<ReferencePoint>& ref_traj, Control& out_u,
-        std::vector<State>* out_pred = nullptr);
+        std::vector<State>* out_pred = nullptr, const ObstacleSampler& obstacles = {});
+
+    double lastObstacleCost() const {
+        return last_obstacle_cost_;
+    }
+    double lastObstacleDistance() const {
+        return last_obstacle_distance_;
+    }
+    int lastObstacleIterations() const {
+        return last_obstacle_iterations_;
+    }
 
     Eigen::Vector3d getLastControl() const {
         return last_u_global_;
@@ -51,8 +61,17 @@ private:
         Eigen::MatrixXd& H, Eigen::VectorXd& g, Eigen::VectorXd& lb, Eigen::VectorXd& ub,
         Eigen::MatrixXd& A_con, Eigen::VectorXd& lbA, Eigen::VectorXd& ubA);
 
+    bool solveQP(const Eigen::MatrixXd& H, const Eigen::VectorXd& g, const Eigen::VectorXd& lb,
+        const Eigen::VectorXd& ub, const Eigen::MatrixXd& A_con, const Eigen::VectorXd& lbA,
+        const Eigen::VectorXd& ubA, Eigen::VectorXd& solution);
+    bool optimizeObstacles(
+        const State& current, const ObstacleSampler& sampler, Eigen::VectorXd& solution);
+
 private:
     MPCConfig config_;
+    double last_obstacle_cost_{0.0};
+    double last_obstacle_distance_{0.0};
+    int last_obstacle_iterations_{0};
 
     // Only storage is reused. Every QP coefficient/bound is rebuilt for each
     // reference/configuration; qpOASES still starts cold on every solve.
@@ -68,4 +87,4 @@ private:
     Eigen::Vector3d last_u_global_{0.0, 0.0, 0.0};
 };
 
-} // namespace minco_controller
+} // namespace mas2027_nav_executor

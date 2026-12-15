@@ -1,0 +1,16 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "查看全局地图（map_server + RViz）",
+			"type": "shell",
+			"command": "bash",
+			"args": [
+				"-lc",
+				"cd \"${workspaceFolder}\" && source /opt/ros/jazzy/setup.bash && colcon build --packages-select map_server --event-handlers console_direct+ && source install/local_setup.bash && ros2 launch map_server view_global_map.launch.py"
+			],
+			"isBackground": true,
+			"problemMatcher": []
+		}
+	]
+}

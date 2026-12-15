@@ -14,13 +14,13 @@ void SimpleCorridorGenerator::setSafetyMargins(double robot_radius, double extra
     }
 }
 
-void SimpleCorridorGenerator::setMap(const std::shared_ptr<rog_map::MapQueryInterface>& map) {
+void SimpleCorridorGenerator::setMap(const nav_grid::QueryPtr& map) {
     map_ = map;
 }
 
 PolyhedronH SimpleCorridorGenerator::generateSafeBox(
     const Eigen::Vector3d& center, double max_radius) const {
-    // 1. Query ROGMap distance field at the box center
+    // 1. Query local distance field at the box center
     constexpr double kMinHalfSize = 0.05; // meters
 
     double dist = 0.0;

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """
-量两台 MID360 在云台上的安装参数，把要改的那几行算好打印出来。
+量两台 MID360 在云台上的安装参数，把要改的那几行算好打印出来.
 
 base_link 就是云台。两台雷达随云台自旋，各自离云台 yaw 轴有个水平半径。两种测量
 互补，都要做：
@@ -82,7 +82,7 @@ SIDES = ("right", "left")
 
 
 def rpy_to_matrix(roll, pitch, yaw):
-    """Rz(yaw)·Ry(pitch)·Rx(roll)，URDF 和驱动 make_transform 用的就是这个顺序。"""
+    """Rz(yaw)·Ry(pitch)·Rx(roll)，URDF 和驱动 make_transform 用的就是这个顺序."""
     cr, sr = math.cos(roll), math.sin(roll)
     cp, sp = math.cos(pitch), math.sin(pitch)
     cy, sy = math.cos(yaw), math.sin(yaw)
@@ -94,29 +94,29 @@ def rpy_to_matrix(roll, pitch, yaw):
 
 
 def matrix_to_rpy(m):
-    """上面那个的逆。pitch 落在 ±90° 内，本车不会碰到万向锁。"""
+    """上面那个的逆。pitch 落在 ±90° 内，本车不会碰到万向锁."""
     pitch = math.atan2(-m[2][0], math.hypot(m[0][0], m[1][0]))
     return math.atan2(m[2][1], m[2][2]), pitch, math.atan2(m[1][0], m[0][0])
 
 
 def transposed_times_vector(m, v):
-    """Rᵀ·v。"""
+    """Rᵀ·v."""
     return tuple(sum(m[k][i] * v[k] for k in range(3)) for i in range(3))
 
 
 def transposed_times_matrix(a, b):
-    """Aᵀ·B。"""
+    """Aᵀ·B."""
     return tuple(tuple(sum(a[k][i] * b[k][j] for k in range(3)) for j in range(3)) for i in range(3))
 
 
 def blind_center(joint):
-    """base_link 原点在该雷达系中的坐标 = -Rᵀ·t。LIO 的 blind_center 就是这个。"""
+    """base_link 原点在该雷达系中的坐标 = -Rᵀ·t。LIO 的 blind_center 就是这个."""
     xyz, rpy = joint
     return tuple(-value for value in transposed_times_vector(rpy_to_matrix(*rpy), xyz))
 
 
 def relative_extrinsic(front, back):
-    """T_front⁻¹·T_back，即驱动的 merge_extrinsic_back_to_front，[x,y,z,roll,pitch,yaw]。"""
+    """T_front⁻¹·T_back，即驱动的 merge_extrinsic_back_to_front，[x,y,z,roll,pitch,yaw]."""
     rotation_front = rpy_to_matrix(*front[1])
     delta = tuple(back[0][i] - front[0][i] for i in range(3))
     translation = transposed_times_vector(rotation_front, delta)
@@ -125,7 +125,7 @@ def relative_extrinsic(front, back):
 
 
 def lidar_elevation(rotation, azimuth_deg, rho, dz):
-    """从雷达原点看：水平距离 rho、方位角 azimuth_deg、高度差 dz 的点，在雷达系里的仰角（度）。"""
+    """从雷达原点看：水平距离 rho、方位角 azimuth_deg、高度差 dz 的点，在雷达系里的仰角（度）."""
     offset = (rho * math.cos(math.radians(azimuth_deg)), rho * math.sin(math.radians(azimuth_deg)), dz)
     norm = math.sqrt(sum(value * value for value in offset))
     if norm < 1e-9:
@@ -134,7 +134,7 @@ def lidar_elevation(rotation, azimuth_deg, rho, dz):
 
 
 def first_visible(rotation, azimuth_deg, dz, limit=10.0):
-    """沿某方位角，高度差 dz 的水平面上第一个落进视场的水平距离；整条线都看不到返回 None。"""
+    """沿某方位角，高度差 dz 的水平面上第一个落进视场的水平距离；整条线都看不到返回 None."""
     rho = 0.01
     while rho <= limit:
         if FOV_MIN_DEG <= lidar_elevation(rotation, azimuth_deg, rho, dz) <= FOV_MAX_DEG:
@@ -144,7 +144,7 @@ def first_visible(rotation, azimuth_deg, dz, limit=10.0):
 
 
 def find_urdf():
-    """源码树，以及从 install/lib 回退到仓库根。"""
+    """源码树，以及从 install/lib 回退到仓库根."""
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = (
         os.path.join(here, "..", "..", URDF_REL_PATH),
@@ -159,7 +159,7 @@ def find_urdf():
 
 
 def read_urdf_joint(name):
-    """读 URDF 某个 fixed 关节的 origin，返回 ((x,y,z), (r,p,y))；读不到返回 None。"""
+    """读 URDF 某个 fixed 关节的 origin，返回 ((x,y,z), (r,p,y))；读不到返回 None."""
     path = find_urdf()
     try:
         with open(path, encoding="utf-8") as handle:
@@ -176,7 +176,7 @@ def read_urdf_joint(name):
 
 
 def solve_linear(matrix, rhs):
-    """高斯消元解小方程组，奇异返回 None。"""
+    """高斯消元解小方程组，奇异返回 None."""
     size = len(rhs)
     rows = [list(row) + [rhs[index]] for index, row in enumerate(matrix)]
     for column in range(size):
@@ -193,7 +193,8 @@ def solve_linear(matrix, rhs):
 
 
 def fit_spin(samples):
-    """解 p_i = a + Rz(yaw_i)·v。返回 (轴心 a, 残差矢量 v, 单帧 RMSE)；解不出返回 None。
+    """
+    解 p_i = a + Rz(yaw_i)·v。返回 (轴心 a, 残差矢量 v, 单帧 RMSE)；解不出返回 None.
 
     对 (a_x, a_y, v_x, v_y) 是线性的，所以不用先拟合圆再去 yaw：残差趋近 0 时圆退化成
     一团噪声、圆心无意义，这个式子照样能解出 v。
@@ -220,7 +221,7 @@ def fit_spin(samples):
 
 
 def total_rotation(yaws):
-    """把 yaw 序列解缠后的累计转角（弧度，带符号）。"""
+    """把 yaw 序列解缠后的累计转角（弧度，带符号）."""
     total = 0.0
     previous = yaws[0]
     for yaw in yaws[1:]:
@@ -235,7 +236,7 @@ def total_rotation(yaws):
 
 
 def collect(imu_topics, odom_topics, args):
-    """一个节点两段采集：先静止收 IMU，再提示转云台收里程计。两段都可以为空。"""
+    """一个节点两段采集：先静止收 IMU，再提示转云台收里程计。两段都可以为空."""
     import rclpy
     from nav_msgs.msg import Odometry
     from rclpy.qos import qos_profile_sensor_data
@@ -278,7 +279,7 @@ def collect(imu_topics, odom_topics, args):
 
 
 def collect_spin(node, odom, odom_topics, args):
-    """自旋段：清掉静止段攒下的里程计，等云台转，边转边报累计角度。"""
+    """自旋段：清掉静止段攒下的里程计，等云台转，边转边报累计角度."""
     import rclpy
 
     for samples in odom.values():
@@ -315,19 +316,19 @@ def collect_spin(node, odom, odom_topics, args):
 
 
 def odom_sample(msg):
-    """Odometry -> (x, y, z, yaw)。"""
+    """Odometry -> (x, y, z, yaw)."""
     q = msg.pose.pose.orientation
     yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
     return (msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z, yaw)
 
 
 def tidy(values):
-    """把 -0.0 和打印精度以下的噪声压成 0.0，免得 -0.0000 被贴进配置里。"""
+    """把 -0.0 和打印精度以下的噪声压成 0.0，免得 -0.0000 被贴进配置里."""
     return tuple(0.0 if abs(value) < 5e-7 else value for value in values)
 
 
 def report(joints, urdf, gravity_by_side=None):
-    """打印两个关节的安装姿态、要改的每一行、以及这套几何的地面覆盖。"""
+    """打印两个关节的安装姿态、要改的每一行、以及这套几何的地面覆盖."""
     gravity_by_side = gravity_by_side or {}
 
     print("\n安装姿态（半径 = 雷达到云台 yaw 轴的水平距离）")
@@ -378,7 +379,7 @@ def report(joints, urdf, gravity_by_side=None):
 
 
 def stats(accel):
-    """三轴均值和单帧标准差。"""
+    """三轴均值和单帧标准差."""
     count = len(accel)
     mean = tuple(sum(sample[i] for sample in accel) / count for i in range(3))
     std = tuple(math.sqrt(sum((sample[i] - mean[i]) ** 2 for sample in accel) / count) for i in range(3))
@@ -386,7 +387,7 @@ def stats(accel):
 
 
 def analyze_static(collected, urdf, args):
-    """静止段：每台雷达的倾角和 gravity。返回 ({side: 关节}, {side: gravity})。"""
+    """静止段：每台雷达的倾角和 gravity。返回 ({side: 关节}, {side: gravity})."""
     per_side = {side: collected[side] for side in SIDES if len(collected[side]) >= 20}
     if not per_side and len(collected.get("merged", [])) >= 20:
         per_side["right"] = collected["merged"]
@@ -432,7 +433,7 @@ def analyze_static(collected, urdf, args):
 
 
 def analyze_spin(collected, urdf, args):
-    """自旋段：每台雷达的水平安装偏移。返回 {side: 关节}。"""
+    """自旋段：每台雷达的水平安装偏移。返回 {side: 关节}."""
     joints = {}
     for side in SIDES:
         samples = collected.get(side, [])
@@ -448,7 +449,7 @@ def analyze_spin(collected, urdf, args):
 
 
 def analyze_spin_side(side, samples, urdf, args):
-    """单台雷达的自旋拟合与打印。返回新关节，或 None。"""
+    """单台雷达的自旋拟合与打印。返回新关节，或 None."""
     yaws = [sample[3] for sample in samples]
     rotation_deg = abs(math.degrees(total_rotation(yaws)))
     z_span = max(sample[2] for sample in samples) - min(sample[2] for sample in samples)
@@ -481,7 +482,7 @@ def analyze_spin_side(side, samples, urdf, args):
 
 
 def run_measure(args, urdf):
-    """按 --spin / --all 决定跑哪几段，最后合成一份完整参数。"""
+    """按 --spin / --all 决定跑哪几段，最后合成一份完整参数."""
     want_static = not args.spin
     want_spin = args.spin or args.all
     imu_topics = {}

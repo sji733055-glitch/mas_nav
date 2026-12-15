@@ -7,7 +7,6 @@
 #include <limits>
 #include <vector>
 
-#include <rog_map/terrain_config.hpp>
 #include <rog_map/rog_map_core/common_lib.hpp>
 #include <rog_map/rog_map_core/sliding_map.h>
 
@@ -35,39 +34,20 @@ struct CellData {
     float confidence{0.0f};
     float occupied_z_min_abs{std::numeric_limits<float>::quiet_NaN()};
     float occupied_z_max_abs{std::numeric_limits<float>::quiet_NaN()};
-    // Last observed support surface, in world Z. Free rays above a floor do
-    // not disprove that floor or a drop at its boundary. Sliding resets it;
-    // a fresh thin-surface observation replaces it.
-    float ground_reference_z{std::numeric_limits<float>::quiet_NaN()};
-    float precise_ground_z{std::numeric_limits<float>::quiet_NaN()};
-    double precise_surface_low{std::numeric_limits<double>::quiet_NaN()};
-    double precise_surface_high{std::numeric_limits<double>::quiet_NaN()};
     float height_delta{0.0f};
     float vertical_occupancy_ratio{0.0f};
-    float free_gap_ratio{0.0f};
     ProjectionClassReason raw_reason{ProjectionClassReason::INSUFFICIENT_OBSERVATION};
     uint8_t traversable{0};
     bool hole_filled{false};
-    bool height_discontinuity{false};
-    // True only for a jump between two adjacent measured cells. Cells inside a
-    // bridged FREE gap carry an inferred barrier: the edge lies somewhere in the
-    // gap, so the live layer blocks all of it, but history must not treat ring
-    // gaps on a measured surface as permanent steps.
-    bool height_discontinuity_measured{false};
     float last_hit_time{0.0f};
     float last_update_time{0.0f};
     double occupied_clear_deadline{0.0};
 };
 
 struct ProjectionLayerConfig {
-    TerrainRecognitionConfig terrain;
     bool unknown_as_occupied{false};
     int min_observed_voxels{2};
     double surface_height_delta_max{0.10};
-    double max_step_height{0.08};
-    bool ground_filter_en{false};
-    double ground_filter_max_span{0.15};
-    double ground_filter_plane_tolerance{0.075};
     double wall_height_delta_min{0.20};
     double wall_occupancy_ratio_min{0.80};
     double tunnel_height_delta_min{0.24};
@@ -84,13 +64,8 @@ struct ProjectionLayerConfig {
 };
 
 struct ColumnStats {
-    // Raw height evidence from multiple measured 25 mm tiles; never ray-only support.
-    bool surface_valid{false};
-    bool surface_conflict{false};
-    double surface_z{0}, surface_low{0}, surface_high{0};
     int observed_count{0};
     int occupied_count{0};
-    int free_between_occupied_count{0};
     int occupied_z_index_min{std::numeric_limits<int>::max()};
     int occupied_z_index_max{std::numeric_limits<int>::min()};
     double occupied_z_min_abs{std::numeric_limits<double>::infinity()};
@@ -98,9 +73,6 @@ struct ColumnStats {
     double last_hit_time{0.0};
     double last_update_time{0.0};
 };
-
-// The same raw-evidence test is used when selecting and applying a height model.
-bool preciseSurfaceExplainsColumn(const ColumnStats& stats, double resolution, double max_span);
 
 struct ProjectionUpdateStats {
     double update_full_time_ms{0.0};
@@ -123,11 +95,10 @@ struct ProjectionSlideResult {
 
 struct TerrainGeometry {
     std::vector<uint8_t> labels;
-    // Unit vector toward increasing ground height; zero outside a fitted slope.
+    // Retained output schema; online column classification has no slope direction.
     std::vector<float> uphill_x;
     std::vector<float> uphill_y;
-    // Per-call work counters; profile checks count uncached 17-point strips,
-    // including their short-window fallbacks. Candidates count (cell, axis) pairs.
+    // Retained diagnostics schema; the basic column classifier leaves these at zero.
     size_t slope_prefilter_rejections{0};
     size_t slope_fit_count{0};
     size_t wave_candidate_count{0};
@@ -183,8 +154,8 @@ public:
     const std::vector<uint8_t>& mask() const {
         return mask_;
     }
-    // Labels: 0=ordinary, 5=slope, 6=tunnel, 7=undulating, 255=unknown.
-    // The executor consumes these labels; classification never relaxes collision masks.
+    // Online labels: 0=ordinary, 1=obstacle, 3=hollow tunnel, 255=unknown.
+    // Map/debug semantics remain independent of collision classification.
     std::vector<uint8_t> terrainLabels() const;
     TerrainGeometry terrainGeometry() const;
     bool empty() const {
@@ -195,7 +166,6 @@ public:
     }
 
 private:
-    std::vector<int> filterGround(const ProjectionLayerConfig& config);
     static void applyValueAndMask(CellData& cell, const ProjectionLayerConfig& config);
     static void collectClassificationStats(
         const std::vector<CellData>& cells, ProjectionUpdateStats* stats);

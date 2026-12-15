@@ -1,71 +1,61 @@
 #pragma once
 
+#include "mas2027_nav_executor/config.hpp"
+#include <condition_variable>
+#include <functional>
 #include <memory>
-#include <cstdint>
+#include <mutex>
 #include <optional>
-#include <string>
+#include <thread>
 
-#include "geometry_msgs/msg/pose_stamped.hpp"
-#include "mas2027_nav_executor/path_planner/trajectory/minco_planner.hpp"
-#include "rclcpp_lifecycle/lifecycle_node.hpp"
-#include "tf2_ros/buffer.h"
-#include "tf2_ros/transform_listener.h"
-#include "visualization_msgs/msg/marker_array.hpp"
+#include "mas2027_nav_executor/path_planner/planning_result.hpp"
+#include "rclcpp/node.hpp"
 
-#include "mas2027_nav_executor/common/environment/terrain_grid.hpp"
-#include "mas2027_nav_executor/task_manager/task_manager.hpp"
-#include "rog_map/map_query_interface.hpp"
-
-namespace rog_map {
-class ROGMapROS;
+namespace minco_planner {
+class MincoPlanner;
+class GlobalPathSearcher;
 }
 
 namespace mas2027_nav_executor {
 
-class OnlineGlobalMap;
-
+// 独立规划 worker：请求与结果各保留一个槽位；新请求覆盖旧请求，旧计算结果不能回流。
 class PathPlanner final {
 public:
-    PathPlanner(std::shared_ptr<TerrainGrid> terrain, double odom_timeout_s,
-        const std::string& odom_frame, double rog_map_timeout_s);
+    using PlanFunction = std::function<PlanningResult(const PlanningRequest&)>;
+    PathPlanner(const rclcpp::Node::SharedPtr& node, const NodeConfig& config,
+        const PlannerConfig& planner);
+    // 可注入计算实现，用于独立验证调度与取消契约。
+    explicit PathPlanner(PlanFunction compute);
     ~PathPlanner();
-    bool acceptGoal(const geometry_msgs::msg::PoseStamped& goal);
-    bool acceptsTrajectory(const rclcpp::Time& stamp) const {
-        return task_manager_ && task_manager_->acceptsTrajectory(stamp);
-    }
-    bool hasActiveGoal() const {
-        return task_manager_ && task_manager_->hasActiveGoal();
-    }
-    rclcpp_lifecycle::LifecycleNode::SharedPtr node() const {
-        return node_;
-    }
-    std::shared_ptr<rog_map::MapQueryInterface> mapQuery() const;
-    // Pin one immutable global map version for a complete future global search.
-    std::shared_ptr<rog_map::MapQueryInterface> globalMapQuery() const;
-    // 当前全局搜索输出的折线（odom 系），供 RViz 显示；无可用路径时返回 false。
-    bool copyLatestGlobalPath(std::vector<geometry_msgs::msg::PoseStamped>& out) const;
+    PathPlanner(const PathPlanner&) = delete;
+    PathPlanner& operator=(const PathPlanner&) = delete;
+
+    bool submit(PlanningRequest request);
+    std::optional<PlanningResult> tryTakeResult();
+    void cancel();
+    void stop();
+    bool busy() const;
 
 private:
-    void publishTerrainVisualization();
-    std::optional<uint64_t> terrain_marker_revision_;
-    rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
-    std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
-    std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
-    std::shared_ptr<rog_map::ROGMapROS> rog_map_;
-    minco_planner::MincoPlanner::Ptr planner_;
-    std::unique_ptr<TaskManager> task_manager_;
-    rclcpp::TimerBase::SharedPtr task_timer_;
-    std::shared_ptr<OnlineGlobalMap> online_global_map_;
-    rclcpp::TimerBase::SharedPtr global_map_timer_;
-    rclcpp::CallbackGroup::SharedPtr global_map_callback_group_;
-    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr global_map_pub_;
-    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr global_terrain_pub_;
-    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr global_height_pub_;
-    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr global_uphill_pub_;
-    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr global_terrain_markers_pub_;
-    std::shared_ptr<TerrainGrid> terrain_;
-    double odom_timeout_s_;
-    double rog_map_timeout_s_;
+    void workerLoop();
+    PlanningResult compute(const PlanningRequest& request, uint64_t revision);
+    bool cancelled(uint64_t revision) const;
+    rcl_interfaces::msg::SetParametersResult tune(const std::vector<rclcpp::Parameter>& parameters);
+
+    std::unique_ptr<minco_planner::GlobalPathSearcher> search_;
+    std::unique_ptr<minco_planner::MincoPlanner> local_;
+    PlannerConfig config_;
+    bool tuning_pending_{false};
+    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr tuning_callback_;
+    PlanFunction compute_;
+    mutable std::mutex mutex_;
+    std::condition_variable condition_;
+    std::optional<PlanningRequest> pending_;
+    std::optional<PlanningResult> result_;
+    uint64_t revision_{0};
+    bool running_{false};
+    bool stopping_{false};
+    std::thread worker_;
 };
 
 } // namespace mas2027_nav_executor

@@ -29,7 +29,6 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include <rog_map/rog_map_core/common_lib.hpp>
-#include <rog_map/terrain_config.hpp>
 
 #ifndef ORIGIN_AT_CORNER
 #ifndef ORIGIN_AT_CENTER
@@ -168,24 +167,8 @@ public:
             update_period_ms = 1;
         }
 
-        visualization_en = false;
         frame_id = "world";
         load("frame_id", frame_id);
-        visualization_frame_id = "";
-        visualization_rate = 5.0;
-        load("visualization.enable", visualization_en);
-        load("visualization.frame_id", visualization_frame_id);
-        load("visualization.rate", visualization_rate);
-        if (visualization_frame_id.empty()) {
-            visualization_frame_id = frame_id;
-        }
-        if (visualization_rate <= 0.0) {
-            visualization_rate = 5.0;
-        }
-        visualization_range = loadVec3("visualization.range", vector<double>{10.0, 10.0, 2.0});
-        if (visualization_range.minCoeff() <= 0) {
-            visualization_en = false;
-        }
 
         resolution = 0.1;
         inflation_resolution = 0.1;
@@ -245,7 +228,6 @@ public:
         min_observed_voxels = 2;
         unknown_as_occupied = true;
         surface_height_delta_max = 0.10;
-        max_step_height = 0.08;
         wall_height_delta_min = 0.20;
         wall_occupancy_ratio_min = 0.80;
         tunnel_height_delta_min = 0.24;
@@ -267,47 +249,6 @@ public:
         load("projection.min_observed_voxels", min_observed_voxels);
         load("projection.unknown_as_occupied", unknown_as_occupied);
         load("projection.surface_height_delta_max", surface_height_delta_max);
-        load("projection.max_step_height", max_step_height);
-        terrain = TerrainRecognitionConfig{};
-        load("projection.terrain.slope.enable", terrain.slope.enable);
-        load("projection.terrain.slope.fit_radius_cells", terrain.slope.fit_radius_cells);
-        load("projection.terrain.slope.min_samples", terrain.slope.min_samples);
-        load("projection.terrain.slope.min_length_m", terrain.slope.min_length_m);
-        load("projection.terrain.slope.min_gradient", terrain.slope.min_gradient);
-        load("projection.terrain.slope.max_gradient", terrain.slope.max_gradient);
-        load("projection.terrain.slope.min_height_change_m", terrain.slope.min_height_change_m);
-        load("projection.terrain.slope.max_plane_rms_m", terrain.slope.max_plane_rms_m);
-        load("projection.terrain.slope.max_plane_residual_m", terrain.slope.max_plane_residual_m);
-        load("projection.terrain.undulating.enable", terrain.undulating.enable);
-        load("projection.terrain.undulating.entry_window_enable",
-            terrain.undulating.entry_window_enable);
-        load("projection.terrain.undulating.entry_max_slope_length_m",
-            terrain.undulating.entry_max_slope_length_m);
-        load("projection.terrain.undulating.entry_min_gradient",
-            terrain.undulating.entry_min_gradient);
-        load("projection.terrain.undulating.entry_max_gradient",
-            terrain.undulating.entry_max_gradient);
-        load("projection.terrain.undulating.min_peak_to_trough_m",
-            terrain.undulating.min_peak_to_trough_m);
-        load("projection.terrain.undulating.max_peak_to_trough_m",
-            terrain.undulating.max_peak_to_trough_m);
-        load("projection.terrain.undulating.min_wavelength_m", terrain.undulating.min_wavelength_m);
-        load("projection.terrain.undulating.max_wavelength_m", terrain.undulating.max_wavelength_m);
-        load("projection.terrain.undulating.min_delta_m", terrain.undulating.min_delta_m);
-        load("projection.terrain.undulating.max_trend_gradient",
-            terrain.undulating.max_trend_gradient);
-        load("projection.terrain.undulating.min_neighbor_correlation",
-            terrain.undulating.min_neighbor_correlation);
-        load("projection.terrain.undulating.min_common_samples",
-            terrain.undulating.min_common_samples);
-        load("projection.terrain.tunnel.enable", terrain.tunnel.enable);
-        load("projection.terrain.tunnel.min_free_gap_ratio", terrain.tunnel.min_free_gap_ratio);
-        load("projection.terrain.tunnel.min_neighbor_support", terrain.tunnel.min_neighbor_support);
-        terrain.validate();
-
-        load("projection.ground_filter.enable", ground_filter_en);
-        load("projection.ground_filter.max_span", ground_filter_max_span);
-        load("projection.ground_filter.plane_tolerance", ground_filter_plane_tolerance);
         load("projection.wall_height_delta_min", wall_height_delta_min);
         load("projection.wall_occupancy_ratio_min", wall_occupancy_ratio_min);
         load("projection.tunnel_height_delta_min", tunnel_height_delta_min);
@@ -340,14 +281,6 @@ public:
         if (!std::isfinite(surface_height_delta_max) || surface_height_delta_max < 0.0) {
             throw std::invalid_argument(
                 "projection.surface_height_delta_max must be a non-negative vertical height difference.");
-        }
-        if (!std::isfinite(max_step_height) || max_step_height <= 0.0) {
-            throw std::invalid_argument("projection.max_step_height must be positive and finite");
-        }
-        if (!std::isfinite(ground_filter_max_span) || ground_filter_max_span <= 0.0 ||
-            !std::isfinite(ground_filter_plane_tolerance) || ground_filter_plane_tolerance <= 0.0 ||
-            ground_filter_plane_tolerance > ground_filter_max_span) {
-            throw std::invalid_argument("invalid projection.ground_filter span or plane tolerance");
         }
         if (!std::isfinite(wall_height_delta_min) ||
             wall_height_delta_min <= surface_height_delta_max) {
@@ -425,9 +358,6 @@ public:
         performance_csv_flush_every_n = 30;
         performance_print_enable = false;
         performance_summary_rate = 1.0;
-        debug_layer_pub_en = true;
-        debug_field_pub_en = true;
-        debug_pub_rate = 5.0;
         load("decay.enable", decay_en);
         load("decay.keep_time", keep_time);
         load("decay.clear_time", decay_clear_time);
@@ -450,9 +380,6 @@ public:
         load("performance.csv_flush_every_n", performance_csv_flush_every_n);
         load("performance.print_enable", performance_print_enable);
         load("performance.summary_rate", performance_summary_rate);
-        load("debug.layer_pub_enable", debug_layer_pub_en);
-        load("debug.field_pub_enable", debug_field_pub_en);
-        load("debug.pub_rate", debug_pub_rate);
 
         auto ray_range = loadVec2("raycasting.ray_range", vector<double>{0.3, 10.0});
         raycast_range_min = ray_range[0];
@@ -485,7 +412,6 @@ public:
         l_free = logit(p_free);
         inf_spherical_neighbor.clear();
         unk_inf_spherical_neighbor.clear();
-        spherical_neighbor.clear();
         for (int dx = -inflation_step; dx <= inflation_step; dx++) {
             for (int dy = -inflation_step; dy <= inflation_step; dy++) {
                 for (int dz = -inflation_step; dz <= inflation_step; dz++) {
@@ -521,30 +447,13 @@ public:
                 });
         }
 
-        constexpr double max_search_dis = 5.0;
-        const int max_seach_step = ceil(max_search_dis / resolution);
-        for (int dx = -max_seach_step; dx <= max_seach_step; dx++) {
-            for (int dy = -max_seach_step; dy <= max_seach_step; dy++) {
-                for (int dz = -max_seach_step; dz <= max_seach_step; dz++) {
-                    if (dx * dx + dy * dy + dz * dz <= max_seach_step * max_seach_step) {
-                        spherical_neighbor.emplace_back(dx, dy, dz);
-                    }
-                }
-            }
-        }
-        std::sort(spherical_neighbor.begin(), spherical_neighbor.end(),
-            [](const Vec3i& a, const Vec3i& b) {
-                return a.x() * a.x() + a.y() * a.y() + a.z() * a.z() <
-                       b.x() * b.x() + b.y() * b.y() + b.z() * b.z();
-            });
         RCLCPP_INFO(node->get_logger(),
             "[ROGMap Config] loaded prefix='%s', frame_id='%s', cloud='%s', "
             "odom='%s', resolution=%.3f, "
-            "map_size=[%.2f %.2f %.2f], projection=%s, field=%s/%s, performance=%s, visualization=%s",
+            "map_size=[%.2f %.2f %.2f], projection=%s, field=%s/%s, performance=%s",
             prefix.c_str(), frame_id.c_str(), cloud_topic.c_str(), odom_topic.c_str(), resolution,
             map_size_d.x(), map_size_d.y(), map_size_d.z(), layer_en ? "on" : "off",
-            field_en ? "on" : "off", field_interpolation.c_str(), performance_enable ? "on" : "off",
-            visualization_en ? "on" : "off");
+            field_en ? "on" : "off", field_interpolation.c_str(), performance_enable ? "on" : "off");
     }
 
     // add 24.07.18 add esdf
@@ -559,11 +468,6 @@ public:
     int min_observed_voxels{2};
     bool unknown_as_occupied{true};
     double surface_height_delta_max{0.10};
-    double max_step_height{0.08};
-    TerrainRecognitionConfig terrain;
-    bool ground_filter_en{false};
-    double ground_filter_max_span{0.15};
-    double ground_filter_plane_tolerance{0.075};
     double wall_height_delta_min{0.20};
     double wall_occupancy_ratio_min{0.80};
     double tunnel_height_delta_min{0.24};
@@ -610,9 +514,6 @@ public:
     int performance_csv_flush_every_n{30};
     bool performance_print_enable{false};
     double performance_summary_rate{1.0};
-    bool debug_layer_pub_en{true};
-    bool debug_field_pub_en{true};
-    double debug_pub_rate{5.0};
 
     bool load_pcd_en{false};
     string pcd_name{"map.pcd"};
@@ -631,14 +532,12 @@ public:
     double virtual_ceil_height{}, virtual_ground_height{};
     int inf_virtual_ceil_height_id_g{}, inf_virtual_ground_height_id_g{};
 
-    bool visualization_en{false}, frontier_extraction_en{false}, raycasting_en{true},
+    bool frontier_extraction_en{false}, raycasting_en{true},
         ros_callback_en{false};
 
     /* Spherical neighbor for inflation*/
     std::vector<Vec3i> inf_spherical_neighbor{};
     std::vector<Vec3i> unk_inf_spherical_neighbor{};
-    /* Spherical neighbor for nearest search within x m*/
-    std::vector<Vec3i> spherical_neighbor{};
 
     /* intensity noise filter*/
     int intensity_thresh{};
@@ -662,9 +561,6 @@ public:
     int unk_inflation_step{0};
 
     double odom_timeout{};
-    Vec3f visualization_range{};
-    string visualization_frame_id{};
-    double visualization_rate{};
 
     double unk_thresh{};
     double map_sliding_thresh{};

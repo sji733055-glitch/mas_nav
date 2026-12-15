@@ -11,7 +11,7 @@ public:
   Visualizer() = default;
   ~Visualizer() = default;
 
-  void configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent, const std::string & global_frame);
+  void configure(const rclcpp::Node::WeakPtr & parent, const std::string & global_frame);
 
   void cleanup();
 
@@ -45,7 +45,7 @@ private:
     int steps,
     double t_step) const;
 
-  rclcpp_lifecycle::LifecycleNode::WeakPtr node_;
+  rclcpp::Node::WeakPtr node_;
   std::string global_frame_;
 
   // Visualization publishers

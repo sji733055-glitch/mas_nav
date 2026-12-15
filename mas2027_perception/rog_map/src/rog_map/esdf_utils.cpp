@@ -47,7 +47,7 @@ inline void computeEDT1DNoAlloc(const std::vector<double>& f, std::vector<double
             if (k <= 0 || s > z[static_cast<size_t>(k)]) {
                 break;
             }
-            --k;
+            --k; // pop back
         }
         ++k;
         v[static_cast<size_t>(k)] = q;

@@ -1,12 +1,13 @@
 #pragma once
 
 #include <vector>
+#include <functional>
 
 #include <Eigen/Core>
 
-namespace minco_controller {
+namespace mas2027_nav_executor {
 
-// 状态：全局系 (map) 下的位姿
+// MPC 的状态、参考点和控制量都在 odom 中表达。
 struct State {
     double x{0.0};
     double y{0.0};
@@ -16,8 +17,7 @@ struct State {
     double omega{0.0};
 };
 
-// 控制量：速度命令 (vx, vy, omega)
-// 约定：对外输出为全局系 (map) 下速度；插件层再转换到 base_link。
+// PathExecutor 在检查通过后将平移速度转到 base_link。
 struct Control {
     double vx{0.0};
     double vy{0.0};
@@ -26,10 +26,26 @@ struct Control {
 
 // 参考点：来自 Minco 轨迹的高精度前馈信息
 struct ReferencePoint {
-    Eigen::Vector2d pos{0.0, 0.0}; // map系位置
-    Eigen::Vector2d vel{0.0, 0.0}; // map系速度(前馈)
+    Eigen::Vector2d pos{0.0, 0.0}; // odom 系位置
+    Eigen::Vector2d vel{0.0, 0.0}; // odom 系速度前馈
     double yaw{0.0};               // 参考航向
     double yaw_rate{0.0};          // 参考角速度(前馈)
+};
+
+// The solver consumes a pinned, world-frame distance field without depending on ROS.
+struct ObstacleSample {
+    bool valid{false};
+    double distance{0.0};
+    Eigen::Vector2d gradient{Eigen::Vector2d::Zero()};
+};
+using ObstacleSampler = std::function<ObstacleSample(const Eigen::Vector2d&, double)>;
+
+struct SoftObstacleParams {
+    bool enable{false};
+    double weight{40.0};
+    double clearance{0.55};
+    int iterations{3};
+    double trust_radius{0.25};
 };
 
 // MPC 配置
@@ -65,9 +81,11 @@ struct MPCConfig {
     double alpha_min{-4.0};
     double alpha_max{4.0};
 
+    SoftObstacleParams obstacles;
+
     // qpOASES 求解器参数
     int max_working_set_recalculations{200};
     double eps_regularization{1e-9};
 };
 
-} // namespace minco_controller
+} // namespace mas2027_nav_executor

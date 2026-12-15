@@ -79,23 +79,17 @@ Visualization Manager:
       Value: true
     - Alpha: 0.45
       Class: rviz_default_plugins/Map
-      Color Scheme: costmap
+      Color Scheme: map
       Draw Behind: true
       Enabled: true
-      Name: HW Cost Map
+      Name: Global Occupancy
       Topic:
         Depth: 1
         Durability Policy: Transient Local
         Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /cost_map
-      Update Topic:
-        Depth: 1
-        Durability Policy: Volatile
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /cost_map_updates
+        Value: /grid_map_view/global
       Use Timestamp: false
       Value: true
     - Alpha: 0.55
@@ -103,190 +97,16 @@ Visualization Manager:
       Color Scheme: map
       Draw Behind: true
       Enabled: true
-      Name: Online Global Map
+      Name: Local Occupancy
       Topic:
         Depth: 1
         Durability Policy: Transient Local
         Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /nav_executor/online_global_map
+        Value: /grid_map_view/local
       Use Timestamp: false
       Value: true
-    - Class: rviz_default_plugins/MarkerArray
-      Enabled: true
-      Name: Remembered Terrain (orange=slope, cyan=tunnel, yellow=undulating)
-      Topic:
-        Depth: 1
-        Durability Policy: Transient Local
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /nav_executor/online_terrain_markers
-      Value: true
-    - Alpha: 0.65
-      Class: rviz_default_plugins/Map
-      Color Scheme: costmap
-      Draw Behind: true
-      Enabled: false
-      Name: Planning Constraints (raster diagnostic)
-      Topic:
-        Depth: 1
-        Durability Policy: Transient Local
-        Filter size: 10
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /planning_constraints
-      Update Topic:
-        Depth: 1
-        Durability Policy: Volatile
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /planning_constraints_updates
-      Use Timestamp: false
-      Value: false
-    - Class: rviz_default_plugins/Marker
-      Enabled: true
-      Name: Planning Constraints (red=blocked, yellow=directional)
-      Topic:
-        Depth: 1
-        Durability Policy: Transient Local
-        Filter size: 10
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /planning_constraints_markers
-      Value: true
-    - Class: rviz_common/Group
-      Displays:
-        - Alpha: 0.45
-          Class: rviz_default_plugins/Map
-          Color Scheme: costmap
-          Draw Behind: true
-          Enabled: false
-          Name: Layer Type
-          Topic:
-            Depth: 1
-            Durability Policy: Volatile
-            History Policy: Keep Last
-            Reliability Policy: Best Effort
-            Value: /rog_map/layer_type
-          Use Timestamp: false
-          Value: false
-        - Alpha: 0.5
-          Class: rviz_default_plugins/Map
-          Color Scheme: map
-          Draw Behind: true
-          Enabled: false
-          Name: Online Terrain Labels (raw 5/6)
-          Topic:
-            Depth: 1
-            Durability Policy: Volatile
-            History Policy: Keep Last
-            Reliability Policy: Best Effort
-            Value: /rog_map/terrain_label
-          Use Timestamp: false
-          Value: false
-        - Alpha: 0.55
-          Class: rviz_default_plugins/Map
-          Color Scheme: map
-          Draw Behind: true
-          Enabled: false
-          Name: Layer Value
-          Topic:
-            Depth: 1
-            Durability Policy: Volatile
-            History Policy: Keep Last
-            Reliability Policy: Best Effort
-            Value: /rog_map/layer_value
-          Use Timestamp: false
-          Value: false
-        - Alpha: 0.32
-          Autocompute Intensity Bounds: true
-          Axis: Z
-          Channel Name: intensity
-          Class: rviz_default_plugins/PointCloud2
-          Color Transformer: Intensity
-          Decay Time: 0
-          Enabled: true
-          Max Color: 125; 220; 255
-          Min Color: 30; 30; 90
-          Name: 2D Distance Field
-          Position Transformer: XYZ
-          Selectable: false
-          Size (Pixels): 2
-          Size (m): 0.04
-          Style: Flat Squares
-          Topic:
-            Depth: 1
-            Durability Policy: Volatile
-            History Policy: Keep Last
-            Reliability Policy: Best Effort
-            Value: /rog_map/field
-          Use Fixed Frame: true
-          Value: true
-        - Alpha: 0.6
-          Autocompute Intensity Bounds: true
-          Axis: Z
-          Channel Name: z
-          Class: rviz_default_plugins/PointCloud2
-          Color Transformer: Intensity
-          Decay Time: 0
-          Enabled: true
-          Name: Height Analysis
-          Position Transformer: XYZ
-          Selectable: false
-          Size (Pixels): 2
-          Size (m): 0.05
-          Style: Points
-          Topic:
-            Depth: 1
-            Durability Policy: Volatile
-            History Policy: Keep Last
-            Reliability Policy: Best Effort
-            Value: /rog_map/layer_height_delta
-          Use Fixed Frame: true
-          Value: true
-        - Alpha: 0.85
-          Class: rviz_default_plugins/PointCloud2
-          Color: 170; 0; 255
-          Color Transformer: FlatColor
-          Decay Time: 0
-          Enabled: true
-          Name: Occupied (purple cubes)
-          Position Transformer: XYZ
-          Selectable: false
-          Size (Pixels): 3
-          Size (m): 0.05
-          Style: Boxes
-          Topic:
-            Depth: 1
-            Durability Policy: Volatile
-            History Policy: Keep Last
-            Reliability Policy: Best Effort
-            Value: /rog_map/occupied
-          Use Fixed Frame: true
-          Value: true
-        - Class: rviz_default_plugins/MarkerArray
-          Enabled: true
-          Name: Map Bound
-          Topic:
-            Depth: 1
-            Durability Policy: Volatile
-            History Policy: Keep Last
-            Reliability Policy: Best Effort
-            Value: /rog_map/map_bound
-          Value: true
-        - Class: rviz_default_plugins/MarkerArray
-          Enabled: true
-          Name: Online Terrain (orange=slope, cyan=tunnel)
-          Topic:
-            Depth: 1
-            Durability Policy: Volatile
-            History Policy: Keep Last
-            Reliability Policy: Best Effort
-            Value: /rog_map/terrain_markers
-          Value: true
-      Enabled: true
-      Name: ROGMAP
     - Alpha: 1
       Autocompute Intensity Bounds: true
       Axis: Z
@@ -340,22 +160,11 @@ Visualization Manager:
       Name: MINCO Trajectory (Path)
       Topic:
         Depth: 1
-        Durability Policy: Transient Local
+        Durability Policy: Volatile
         Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /nav_executor/minco_path
-      Value: true
-    - Class: rviz_default_plugins/Marker
-      Enabled: true
-      Name: MINCO Trajectory
-      Topic:
-        Depth: 1
-        Durability Policy: Transient Local
-        Filter size: 10
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /nav_executor/debug/minco_trajectory
+        Value: /opt_path_vis
       Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
@@ -368,21 +177,6 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /nav_executor/debug/safe_corridor
       Value: true
-    # 全局搜索（SMAC 2D / Astar）输出的折线。放在显示列表最后 = 最后渲染 = 画在最上层。
-    # 线宽/颜色由消息里的 Marker 决定（node.visualization.global_plan_*），默认 0.15 m 青色，
-    # 比 MINCO 轨迹（0.07 m、按速度染色）粗一倍以上，用来一眼看清「搜索想让它怎么绕」。
-    - Class: rviz_default_plugins/Marker
-      Enabled: true
-      Name: Global Plan (SMAC search, thick)
-      Topic:
-        Depth: 1
-        Durability Policy: Transient Local
-        Filter size: 10
-        History Policy: Keep Last
-        Reliability Policy: Reliable
-        Value: /nav_executor/debug/global_plan
-      Value: true
-    # 同一条折线的 nav_msgs/Path 版本，给需要量坐标/取点数的工具用（虚线细一点，不抢视线）。
     - Alpha: 0.9
       Buffer Length: 1
       Class: rviz_default_plugins/Path
@@ -397,7 +191,7 @@ Visualization Manager:
         Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /nav_executor/global_plan
+        Value: /astar_path_vis
       Value: true
   Enabled: true
   Global Options:

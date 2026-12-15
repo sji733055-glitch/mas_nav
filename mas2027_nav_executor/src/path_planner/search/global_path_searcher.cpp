@@ -1,12 +1,9 @@
 #include "mas2027_nav_executor/path_planner/search/global_path_searcher.hpp"
-#include "mas2027_nav_executor/common/environment/history_frontier.hpp"
-#include "mas2027_nav_executor/common/environment/online_global_map.hpp"
-#include "mas2027_nav_executor/common/environment/terrain_map_query.hpp"
-#include "mas2027_nav_executor/common/environment/terrain_semantics.hpp"
-#include "rog_map/projection_layer.hpp"
-#include "rog_map/query_adapter.hpp"
 
 #include "tf2/utils.h"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
+#include "mas2027_nav_executor/config.hpp"
+#include "minco_core/header.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -18,104 +15,7 @@ namespace minco_planner {
 
 namespace {
 
-constexpr double kDeadEndRadius = 2.0;
-constexpr double kDeadEndMemoryS = 120.0;
-constexpr double kRecoveryTimeoutS = 60.0;
-constexpr double kRecoveryReachedDistance = 1.0;
-
-// The fixed undulating segment is known drivable after one confirmation, but
-// the live projection still treats cells hidden behind a crest as unknown.
-// Open only unknown cells inside the latched corridor; occupied cells and all
-// other geometry keep their original authority.
-class CorridorQuery final : public rog_map::MapQueryInterface {
-public:
-    CorridorQuery(std::shared_ptr<rog_map::MapQueryInterface> base,
-        std::shared_ptr<const mas2027_nav_executor::OnlineGlobalMapSnapshot> corridor)
-        : base_(std::move(base)), corridor_(std::move(corridor)) {}
-
-    bool worldToMap(double x, double y, unsigned int& mx, unsigned int& my) const override {
-        return base_->worldToMap(x, y, mx, my);
-    }
-    void mapToWorld(unsigned int mx, unsigned int my, double& x, double& y) const override {
-        base_->mapToWorld(mx, my, x, y);
-    }
-    unsigned int sizeX() const override {
-        return base_->sizeX();
-    }
-    unsigned int sizeY() const override {
-        return base_->sizeY();
-    }
-    double resolution() const override {
-        return base_->resolution();
-    }
-    double originX() const override {
-        return base_->originX();
-    }
-    double originY() const override {
-        return base_->originY();
-    }
-    double snapshotStampSeconds() const override {
-        return base_->snapshotStampSeconds();
-    }
-    bool isValid(unsigned int mx, unsigned int my) const override {
-        return base_->isValid(mx, my);
-    }
-    uint8_t value(unsigned int mx, unsigned int my) const override {
-        const uint8_t raw = base_->value(mx, my);
-        return raw == 255U && openUnknown(mx, my) ? 0U : raw;
-    }
-    bool isFree(unsigned int mx, unsigned int my) const override {
-        return value(mx, my) == 0U;
-    }
-    const unsigned char* values() const override {
-        return base_->values();
-    }
-    bool copyValues(std::vector<unsigned char>& out) const override {
-        if (!base_->copyValues(out))
-            return false;
-        if (!corridor_)
-            return true;
-        for (unsigned int my = 0; my < sizeY(); ++my)
-            for (unsigned int mx = 0; mx < sizeX(); ++mx) {
-                const size_t i = static_cast<size_t>(my) * sizeX() + mx;
-                if (i < out.size() && out[i] == 255U && openUnknown(mx, my))
-                    out[i] = 0U;
-            }
-        return true;
-    }
-    rog_map::QueryResult query(const Eigen::Vector3d& position) const override {
-        auto result = base_->query(position);
-        if (corridor_ && corridor_->nearWave(position.x(), position.y(), 0.0) &&
-            (!result.ok || result.distance < 0.0)) {
-            result.ok = true;
-            result.status = rog_map::QueryStatus::OK;
-            result.distance = 3.0;
-            result.gradient.setZero();
-        }
-        return result;
-    }
-    bool evaluate(const Eigen::Vector3d& position, double& distance,
-        Eigen::Vector3d& gradient) const override {
-        const auto result = query(position);
-        distance = result.distance;
-        gradient = result.gradient;
-        return result.ok;
-    }
-
-private:
-    bool openUnknown(unsigned int mx, unsigned int my) const {
-        if (!corridor_)
-            return false;
-        double x = 0.0, y = 0.0;
-        base_->mapToWorld(mx, my, x, y);
-        return corridor_->nearWave(x, y, 0.0);
-    }
-    std::shared_ptr<rog_map::MapQueryInterface> base_;
-    std::shared_ptr<const mas2027_nav_executor::OnlineGlobalMapSnapshot> corridor_;
-};
-
-bool projectStartToFreeCell(
-    const std::shared_ptr<rog_map::MapQueryInterface>& map, unsigned int& mx, unsigned int& my) {
+bool projectStartToFreeCell(const nav_grid::QueryPtr& map, unsigned int& mx, unsigned int& my) {
     if (!map || map->isFree(mx, my)) {
         return true;
     }
@@ -158,8 +58,8 @@ bool projectStartToFreeCell(
     return false;
 }
 
-bool cellHasSearchClearance(const std::shared_ptr<rog_map::MapQueryInterface>& map, unsigned int mx,
-    unsigned int my, double required_clearance) {
+bool cellHasSearchClearance(
+    const nav_grid::QueryPtr& map, unsigned int mx, unsigned int my, double required_clearance) {
     if (!map || !(required_clearance > 0.0)) {
         return true;
     }
@@ -177,8 +77,8 @@ bool cellHasSearchClearance(const std::shared_ptr<rog_map::MapQueryInterface>& m
 // iterations=1. Search outward for a nearby cell that satisfies both cost and
 // clearance, but keep the shift bounded so the global path stays attached to
 // the robot. The local planner still starts from the actual measured pose.
-bool projectStartToSearchableCell(const std::shared_ptr<rog_map::MapQueryInterface>& map,
-    unsigned int& mx, unsigned int& my, double required_clearance, double max_shift) {
+bool projectStartToSearchableCell(const nav_grid::QueryPtr& map, unsigned int& mx, unsigned int& my,
+    double required_clearance, double max_shift) {
     if (!map || !(required_clearance > 0.0) || !(max_shift > 0.0)) {
         return true;
     }
@@ -245,10 +145,9 @@ bool smacTraversableCost(const unsigned char cost, const bool allow_unknown) {
 // 目标格本身不可通行或净空不足时，沿 start→goal 的方向从目标往后退，
 // 找最近一个满足搜索净空的可通行格作为接近点。搜索路径仍然经过完整
 // SMAC/MINCO 安全和地形校验；这里只避免整个目标因为最后一格被直接拒掉。
-bool findGoalApproach(const std::shared_ptr<rog_map::MapQueryInterface>& query,
-    const geometry_msgs::msg::Pose& start, const geometry_msgs::msg::Pose& goal,
-    double required_clearance, bool allow_unknown, double max_shorten,
-    geometry_msgs::msg::Pose& approach, double& shorten_distance) {
+bool findGoalApproach(const nav_grid::QueryPtr& query, const geometry_msgs::msg::Pose& start,
+    const geometry_msgs::msg::Pose& goal, double required_clearance, bool allow_unknown,
+    double max_shorten, geometry_msgs::msg::Pose& approach, double& shorten_distance) {
     if (!query || !(required_clearance > 0.0) || !(max_shorten > 0.0) ||
         !std::isfinite(start.position.x) || !std::isfinite(start.position.y) ||
         !std::isfinite(goal.position.x) || !std::isfinite(goal.position.y)) {
@@ -317,10 +216,10 @@ bool findGoalApproach(const std::shared_ptr<rog_map::MapQueryInterface>& query,
 // 在目标格被占据、且沿 start→goal 的直线接近点也找不到时，退化为在目标周围
 // 的环带内寻找最近的可通行格。只接受朝机器人一侧的候选，避免把目标“弹出”
 // 到墙的另一面；如果目标周围只有远侧自由格，仍交给子目标回退处理。
-bool findGoalEjection(const std::shared_ptr<rog_map::MapQueryInterface>& query,
-    const geometry_msgs::msg::Pose& start, const geometry_msgs::msg::Pose& goal,
-    double required_clearance, bool allow_unknown, double max_shift,
-    geometry_msgs::msg::Pose& ejected, double& shift_distance, bool& used_radial) {
+bool findGoalEjection(const nav_grid::QueryPtr& query, const geometry_msgs::msg::Pose& start,
+    const geometry_msgs::msg::Pose& goal, double required_clearance, bool allow_unknown,
+    double max_shift, geometry_msgs::msg::Pose& ejected, double& shift_distance,
+    bool& used_radial) {
     used_radial = false;
     if (!query || !(required_clearance > 0.0) || !(max_shift > 0.0) ||
         !std::isfinite(start.position.x) || !std::isfinite(start.position.y) ||
@@ -413,7 +312,7 @@ bool findGoalEjection(const std::shared_ptr<rog_map::MapQueryInterface>& query,
     return false;
 }
 
-bool knownBlockedWithoutEjection(const std::shared_ptr<rog_map::MapQueryInterface>& query,
+bool knownBlockedWithoutEjection(const nav_grid::QueryPtr& query,
     const geometry_msgs::msg::Pose& start, const geometry_msgs::msg::Pose& goal,
     double required_clearance, bool allow_unknown, double max_shorten) {
     if (!query || !(required_clearance > 0.0) || !(max_shorten > 0.0))
@@ -432,8 +331,8 @@ bool knownBlockedWithoutEjection(const std::shared_ptr<rog_map::MapQueryInterfac
                approach, shorten_distance, radial);
 }
 
-bool hasCompleteApproachWindow(const std::shared_ptr<rog_map::MapQueryInterface>& query,
-    const geometry_msgs::msg::Pose& goal, double max_shorten) {
+bool hasCompleteApproachWindow(
+    const nav_grid::QueryPtr& query, const geometry_msgs::msg::Pose& goal, double max_shorten) {
     if (!query || !(max_shorten > 0.0))
         return false;
     unsigned int gx = 0U, gy = 0U;
@@ -448,10 +347,9 @@ bool hasCompleteApproachWindow(const std::shared_ptr<rog_map::MapQueryInterface>
     return std::min({left, bottom, right, top}) > margin;
 }
 
-void logCellDiagnostics(const rclcpp::Logger& logger,
-    const std::shared_ptr<rog_map::MapQueryInterface>& query, const std::string& source,
-    const std::string& label, unsigned int mx, unsigned int my, bool allow_unknown,
-    double minimum_clearance = 0.0) {
+void logCellDiagnostics(const rclcpp::Logger& logger, const nav_grid::QueryPtr& query,
+    const std::string& source, const std::string& label, unsigned int mx, unsigned int my,
+    bool allow_unknown, double minimum_clearance = 0.0) {
     if (!query || !query->isValid(mx, my)) {
         RCLCPP_WARN(logger, "[MincoPlanner] %s %s cell=(%u,%u) is invalid for map size=%ux%u",
             source.c_str(), label.c_str(), mx, my, query ? query->sizeX() : 0U,
@@ -508,1218 +406,67 @@ void logCellDiagnostics(const rclcpp::Logger& logger,
         "query_free=%s "
         "cost_traversable=%s smac_traversable=%s clearance=%.3f "
         "minimum_clearance=%.3f "
-        "field_status=%s snapshot=%llu projection=%llu mask=%llu field=%llu "
+        "field_status=%s revision=%llu "
         "allow_unknown=%s 5x5(valid=%d invalid=%d free=%d unknown=%d blocked=%d "
         "cost_traversable=%d)",
         source.c_str(), label.c_str(), mx, my, wx, wy, static_cast<unsigned int>(cost),
         cellCostLabel(cost), query->isFree(mx, my) ? "true" : "false",
         cost_traversable ? "true" : "false", cost_traversable && clearance_ok ? "true" : "false",
-        field.distance, minimum_clearance, rog_map::queryStatusName(field.status),
-        static_cast<unsigned long long>(field.snapshot_sequence),
-        static_cast<unsigned long long>(field.projection_sequence),
-        static_cast<unsigned long long>(field.mask_sequence),
-        static_cast<unsigned long long>(field.field_sequence), allow_unknown ? "true" : "false",
-        valid, invalid, free, unknown, blocked, cost_traversable_count);
+        field.distance, minimum_clearance, nav_grid::queryStatusName(field.status),
+        static_cast<unsigned long long>(field.revision), allow_unknown ? "true" : "false", valid,
+        invalid, free, unknown, blocked, cost_traversable_count);
 }
 
 } // namespace
 
-void GlobalPathSearcher::configure(std::shared_ptr<tf2_ros::Buffer> tf, Astar* astar,
-    mas2027_nav_executor::smac::SmacPlanner2DSimple* smac, bool use_smac, bool allow_unknown,
-    double tolerance, rclcpp::Logger logger) {
-    tf_ = std::move(tf);
-    astar_ = astar;
-    smac_ = smac;
-    use_smac_ = use_smac;
-    allow_unknown_ = allow_unknown;
-    tolerance_ = tolerance;
-    logger_ = logger;
-}
-
-void GlobalPathSearcher::setQuery(const std::shared_ptr<rog_map::MapQueryInterface>& global_query) {
-    global_query_ = global_query;
-    if (astar_) {
-        astar_->setMap(global_query_);
-    }
-}
-
-bool GlobalPathSearcher::normalizePoseToFrame(const geometry_msgs::msg::PoseStamped& in,
-    const std::string& fallback_frame, const std::string& target_frame, const std::string& context,
-    geometry_msgs::msg::PoseStamped& out) const {
-    out = in;
-    if (out.header.frame_id.empty()) {
-        out.header.frame_id = fallback_frame;
-        RCLCPP_WARN(logger_, "[MincoPlanner] %s pose frame is empty, treating it as %s.",
-            context.c_str(), fallback_frame.c_str());
-    }
-
-    if (out.header.frame_id == target_frame) {
-        out.header.frame_id = target_frame;
-        return true;
-    }
-
-    if (!tf_) {
-        RCLCPP_ERROR(logger_,
-            "[MincoPlanner] Cannot transform %s pose from %s to %s: TF "
-            "buffer is null.",
-            context.c_str(), out.header.frame_id.c_str(), target_frame.c_str());
-        return false;
-    }
-
-    try {
-        out = tf_->transform(out, target_frame);
-        out.header.frame_id = target_frame;
-        return true;
-    } catch (const tf2::TransformException& ex) {
-        RCLCPP_ERROR(logger_, "[MincoPlanner] Failed to transform %s pose from %s to %s: %s",
-            context.c_str(), in.header.frame_id.c_str(), target_frame.c_str(), ex.what());
-        return false;
-    }
-}
-
-bool GlobalPathSearcher::goalKnownInvalid(const geometry_msgs::msg::PoseStamped& start,
-    const geometry_msgs::msg::PoseStamped& goal, const PlannerModeContext& mode_context) const {
-    std::lock_guard<std::mutex> lock(search_mutex_);
-    if (terrain_ || !use_smac_ || !smac_ || !online_terrain_)
-        return false;
-    const auto query = mode_context.globalQuery();
-    const auto remembered = online_terrain_->snapshot();
-    if (!query || !remembered)
-        return false;
-
-    geometry_msgs::msg::PoseStamped start_rog, goal_rog;
-    if (!normalizePoseToFrame(start, mode_context.rogFrame(), mode_context.rogFrame(),
-            "goal admission start", start_rog) ||
-        !normalizePoseToFrame(goal, mode_context.rogFrame(), mode_context.rogFrame(),
-            "goal admission goal", goal_rog)) {
-        return false;
-    }
-    unsigned int gx = 0U, gy = 0U, hx = 0U, hy = 0U;
-    const double x = goal_rog.pose.position.x;
-    const double y = goal_rog.pose.position.y;
-    if (!query->worldToMap(x, y, gx, gy) || !remembered->worldToMap(x, y, hx, hy) ||
-        remembered->value(hx, hy) != 254U) {
-        return false;
-    }
-    // A missing approach candidate near the rolling-window edge is not proof
-    // that no candidate exists. Defer such goals to normal online exploration.
-    if (!hasCompleteApproachWindow(query, goal_rog.pose, goal_approach_max_shorten_))
-        return false;
-    const double primary = smac_->minimumClearance();
-    const double relaxed = relaxed_minimum_clearance_ > 0.0 && relaxed_minimum_clearance_ < primary
-                               ? relaxed_minimum_clearance_
-                               : primary;
-    return knownBlockedWithoutEjection(
-        query, start_rog.pose, goal_rog.pose, relaxed, allow_unknown_, goal_approach_max_shorten_);
-}
-
-bool GlobalPathSearcher::plan(const geometry_msgs::msg::PoseStamped& start,
-    const geometry_msgs::msg::PoseStamped& goal, const PlannerModeContext& mode_context,
-    std::vector<geometry_msgs::msg::PoseStamped>& latest_global_path) {
-    std::lock_guard<std::mutex> lock(search_mutex_);
-    const bool success = planExploration(start, goal, mode_context, latest_global_path);
-    if (success && !terrain_ && !latest_global_path.empty()) {
-        geometry_msgs::msg::PoseStamped actual;
-        const auto query = mode_context.globalQuery();
-        unsigned int ax, ay, bx, by;
-        if (query &&
-            normalizePoseToFrame(start, mode_context.rogFrame(),
-                latest_global_path.front().header.frame_id, "path start", actual) &&
-            query->worldToMap(actual.pose.position.x, actual.pose.position.y, ax, ay) &&
-            query->worldToMap(latest_global_path.front().pose.position.x,
-                latest_global_path.front().pose.position.y, bx, by) &&
-            ax == bx && ay == by) {
-            // Keep the checked real-to-grid first edge. Re-inserting the snapped
-            // center here can manufacture a dip toward a nearby remembered drop.
-            latest_global_path.front().pose.position = actual.pose.position;
-        }
-    }
-    return success;
-}
-
-bool GlobalPathSearcher::planExploration(const geometry_msgs::msg::PoseStamped& start,
-    const geometry_msgs::msg::PoseStamped& goal, const PlannerModeContext& mode_context,
-    std::vector<geometry_msgs::msg::PoseStamped>& latest_global_path) {
-    last_goal_invalid_ = false;
-    last_goal_blocked_retryable_ = false;
-    last_goal_shifted_ = false;
-    const auto live_query = mode_context.globalQuery();
-    const auto wave_history = online_terrain_ ? online_terrain_->snapshot() : nullptr;
-    const std::shared_ptr<rog_map::MapQueryInterface> query =
-        (live_query && wave_history) ? std::make_shared<CorridorQuery>(live_query, wave_history)
-                                     : live_query;
-    if (!astar_ || !query) {
-        RCLCPP_ERROR(logger_, "[MincoPlanner] ROGMap global search query is unavailable.");
-        return false;
-    }
-
-    geometry_msgs::msg::PoseStamped start_rog;
-    geometry_msgs::msg::PoseStamped goal_rog;
-    if (!normalizePoseToFrame(start, mode_context.rogFrame(), mode_context.rogFrame(),
-            "EXPLORATION start", start_rog) ||
-        !normalizePoseToFrame(
-            goal, mode_context.rogFrame(), mode_context.rogFrame(), "EXPLORATION goal", goal_rog)) {
-        return false;
-    }
-
-    const auto& goal_position = goal_rog.pose.position;
-    if (!online_exploration_goal_ ||
-        std::hypot(goal_position.x - online_exploration_goal_->pose.position.x,
-            goal_position.y - online_exploration_goal_->pose.position.y) > 1e-3 ||
-        goal_rog.header.stamp.sec != online_exploration_goal_->header.stamp.sec ||
-        goal_rog.header.stamp.nanosec != online_exploration_goal_->header.stamp.nanosec) {
-        online_exploration_goal_ = goal_rog;
-        committed_online_subgoal_.reset();
-        committed_online_from_history_ = false;
-        completed_online_subgoals_.clear();
-        failed_online_subgoals_.clear();
-        suspended_history_subgoal_.reset();
-        dead_ends_.clear();
-        recovery_target_.reset();
-    }
-
-    std::function<bool()> cancel_checker = []() { return !rclcpp::ok(); };
-
-    // Static terrain owns global topology; ROGMap owns all online-obstacle
-    // handling.
-    if (terrain_) {
-        const auto terrain = terrain_->snapshot();
-        if (!terrain) {
-            RCLCPP_WARN(logger_, "Static terrain layers are not ready");
-            return false;
-        }
-        try {
-            const auto rog_to_map = tf_->lookupTransform(
-                terrain->cost.header.frame_id, mode_context.rogFrame(), tf2::TimePointZero);
-            const auto map_to_rog = tf_->lookupTransform(
-                mode_context.rogFrame(), terrain->cost.header.frame_id, tf2::TimePointZero);
-            geometry_msgs::msg::PoseStamped start_map, goal_map;
-            tf2::doTransform(start_rog, start_map, rog_to_map);
-            tf2::doTransform(goal_rog, goal_map, rog_to_map);
-            // 静态地形图上的纯栅格 A*
-            // 作为主搜索：无速度/加速度可行性约束、无扩展预算，
-            // 目标可通行即出解，远处目标也能毫秒级返回。切勿改回全向 Kino
-            // 状态格点搜索： 它按速度/加速度扩展状态格点，单节点最多 248
-            // 个后继，真实障碍图上 3 m 起大量方向无解。
-            auto terrain_query = std::make_shared<mas2027_nav_executor::TerrainMapQuery>(terrain_);
-            nav_msgs::msg::Path terrain_plan;
-            terrain_plan.header.stamp = rclcpp::Clock().now();
-            terrain_plan.header.frame_id = mode_context.outputFrame();
-            const auto terrain_direction = mas2027_nav_executor::makeDirectedTerrainSampler(
-                terrain_query->sizeX(), terrain_query->sizeY(), terrain_query->resolution(),
-                terrain_query->originX(), terrain_query->originY(),
-                [terrain](double x, double y) { return terrain->sampleTerrain(x, y); },
-                directed_terrain_);
-            auto slope_edge = [terrain, terrain_query, terrain_direction, cfg = directed_terrain_](
-                                  unsigned int x, unsigned int y, unsigned int next_x,
-                                  unsigned int next_y) {
-                double ax = 0.0, ay = 0.0, bx = 0.0, by = 0.0;
-                terrain_query->mapToWorld(x, y, ax, ay);
-                terrain_query->mapToWorld(next_x, next_y, bx, by);
-                return terrain->slopeTransition({ax, ay}, {bx, by}) &&
-                       mas2027_nav_executor::directed_terrain_edge_allowed(terrain_direction,
-                           {ax, ay}, {bx, by}, cfg, 0.5 * terrain_query->resolution());
-            };
-            if (!makePlanOnQuery(start_map.pose, goal_map.pose, terrain_query,
-                    mode_context.outputFrame(), "Terrain", tolerance_, cancel_checker, terrain_plan,
-                    latest_global_path, slope_edge)) {
-                return false;
-            }
-
-            // makePlanOnQuery 的 output_frame 只写
-            // header.frame_id、不做坐标变换，而路径点来自
-            // query->mapToWorld()（地形图查询坐标系 map）：必须换算到
-            // outputFrame，否则种子路径 整体错位，MINCO
-            // 只能沿错误参考线优化，表现为"出解但车一动不动"。
-            for (auto& pose : latest_global_path) {
-                geometry_msgs::msg::PoseStamped in = pose;
-                in.header.frame_id = terrain->cost.header.frame_id;
-                geometry_msgs::msg::PoseStamped out;
-                tf2::doTransform(in, out, map_to_rog);
-                out.header.frame_id = mode_context.outputFrame();
-                pose = out;
-            }
-            return latest_global_path.size() >= 2U;
-        } catch (const tf2::TransformException& ex) {
-            RCLCPP_WARN(logger_, "Cannot align terrain map with planning frame: %s", ex.what());
-            return false;
-        }
-    }
-
-    // Online-only mode searches the rolling ROGMap and advances using observed
-    // subgoals.
-    const auto adapter = std::dynamic_pointer_cast<rog_map::QueryAdapter>(live_query);
-    const auto semantic = adapter ? adapter->snapshot() : nullptr;
-    if (online_terrain_) {
-        const Eigen::Vector2d travel(goal_rog.pose.position.x - start_rog.pose.position.x,
-            goal_rog.pose.position.y - start_rog.pose.position.y);
-        if (travel.allFinite() && travel.norm() > 1e-9)
-            online_terrain_->setWaveTravelDirection(travel.normalized());
-    }
-    const auto remembered = wave_history;
-    const auto live_direction =
-        semantic ? mas2027_nav_executor::makeDirectedTerrainSampler(
-                       semantic->width, semantic->height, semantic->resolution, semantic->origin_x,
-                       semantic->origin_y,
-                       [semantic](double x, double y) { return semantic->sampleTerrain(x, y); },
-                       directed_terrain_)
-                 : mas2027_nav_executor::TerrainSampler{};
-    const auto history_direction =
-        remembered
-            ? mas2027_nav_executor::makeDirectedTerrainSampler(
-                  remembered->sizeX(), remembered->sizeY(), remembered->resolution(),
-                  remembered->originX(), remembered->originY(),
-                  [remembered](double x, double y) { return remembered->sampleTerrain(x, y); },
-                  directed_terrain_,
-                  [remembered](int x, int y) { return remembered->isFree(x, y); })
-            : mas2027_nav_executor::TerrainSampler{};
-    const auto target_height_penalty = [this, remembered](double x, double y) {
-        if (!(target_height_clearance_ > 0.0) || !remembered)
-            return 0.0;
-        const auto q = remembered->queryHeight({x, y, 0.0});
-        return q.ok && std::isfinite(q.distance)
-                   ? 4.0 * std::max(0.0, target_height_clearance_ - q.distance)
-                   : 0.0;
-    };
-    unsigned int sx = 0;
-    unsigned int sy = 0;
-    if (!query->worldToMap(start_rog.pose.position.x, start_rog.pose.position.y, sx, sy)) {
-        RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-            "[MincoPlanner] ROGMap boundary check failed: "
-            "EXPLORATION start (%.2f, %.2f) is outside ROGMap.",
-            start_rog.pose.position.x, start_rog.pose.position.y);
-        return false;
-    }
-
-    unsigned int gx = 0;
-    unsigned int gy = 0;
-    const bool goal_inside =
-        query->worldToMap(goal_rog.pose.position.x, goal_rog.pose.position.y, gx, gy);
-    const auto live_sides =
-        semantic && semantic->width == static_cast<int>(query->sizeX()) &&
-                semantic->height == static_cast<int>(query->sizeY())
-            ? std::make_shared<const std::vector<uint8_t>>(
-                  mas2027_nav_executor::buildSlopeSideMask(semantic->width, semantic->height,
-                      semantic->terrain_labels, semantic->uphill_x, semantic->uphill_y))
-            : nullptr;
-    const double height_clearance = use_smac_ && smac_ ? smac_->minimumClearance() : 0.0;
-    const Eigen::Vector2d height_origin(start_rog.pose.position.x, start_rog.pose.position.y);
-    // Diagnostics only: count which online edge rule rejected expansions and
-    // keep the rejected cell nearest the goal. Does not change any decision.
-    struct EdgeRejectStats {
-        size_t live_side{}, remembered_cell{}, remembered_clearance{}, direction{};
-        double best_distance{std::numeric_limits<double>::infinity()};
-        double best_x{}, best_y{};
-        const char* best_reason{"none"};
-    };
-    const auto edge_stats = std::make_shared<EdgeRejectStats>();
-    const double edge_goal_x = goal_rog.pose.position.x, edge_goal_y = goal_rog.pose.position.y;
-    const auto note_reject = [edge_stats, query, edge_goal_x, edge_goal_y](
-                                 unsigned int nx, unsigned int ny, const char* reason) {
-        double wx = 0.0, wy = 0.0;
-        query->mapToWorld(nx, ny, wx, wy);
-        const double d = std::hypot(wx - edge_goal_x, wy - edge_goal_y);
-        if (d < edge_stats->best_distance) {
-            edge_stats->best_distance = d;
-            edge_stats->best_x = wx;
-            edge_stats->best_y = wy;
-            edge_stats->best_reason = reason;
-        }
-    };
-    const auto online_edge = [remembered, live_sides, semantic, query, height_clearance,
-                                 height_origin, edge_stats, note_reject, live_direction,
-                                 history_direction, start_x = sx, start_y = sy,
-                                 cfg = directed_terrain_](unsigned int x, unsigned int y,
-                                 unsigned int next_x, unsigned int next_y) {
-        if (live_sides &&
-            live_sides->size() == static_cast<size_t>(query->sizeX()) * query->sizeY()) {
-            const auto is_slope = [&semantic](size_t idx) {
-                return semantic && idx < semantic->terrain_labels.size() &&
-                       semantic->terrain_labels[idx] == 5U;
-            };
-            const size_t a = static_cast<size_t>(y) * query->sizeX() + x;
-            const size_t b = static_cast<size_t>(next_y) * query->sizeX() + next_x;
-            if (((*live_sides)[a] && !is_slope(a)) || ((*live_sides)[b] && !is_slope(b))) {
-                ++edge_stats->live_side;
-                note_reject(next_x, next_y, "live_side");
-                return false;
-            }
-            if (x != next_x && y != next_y) {
-                const size_t c1 = static_cast<size_t>(y) * query->sizeX() + next_x;
-                const size_t c2 = static_cast<size_t>(next_y) * query->sizeX() + x;
-                if (((*live_sides)[c1] && !is_slope(c1)) || ((*live_sides)[c2] && !is_slope(c2))) {
-                    ++edge_stats->live_side;
-                    note_reject(next_x, next_y, "live_side");
-                    return false;
-                }
-            }
-        }
-        if (remembered) {
-            double ax = 0.0, ay = 0.0, bx = 0.0, by = 0.0;
-            query->mapToWorld(x, y, ax, ay);
-            query->mapToWorld(next_x, next_y, bx, by);
-            if (x == start_x && y == start_y) {
-                // The robot occupies its measured pose, not the cell center. A
-                // center closer to a drop must not make every otherwise-safe exit
-                // fail.
-                ax = height_origin.x();
-                ay = height_origin.y();
-                if (next_x == start_x && next_y == start_y) {
-                    bx = ax;
-                    by = ay;
-                }
-            }
-            if (!remembered->terrainTransition(ax, ay, bx, by, height_clearance, height_origin)) {
-                if (!remembered->terrainTransition(ax, ay, bx, by, 0.0, height_origin)) {
-                    ++edge_stats->remembered_cell;
-                    note_reject(next_x, next_y, "remembered_side_or_height_cell");
-                } else {
-                    ++edge_stats->remembered_clearance;
-                    note_reject(next_x, next_y, "remembered_height_clearance");
-                }
-                return false;
-            }
-        }
-        double ax = 0.0, ay = 0.0, bx = 0.0, by = 0.0;
-        query->mapToWorld(x, y, ax, ay);
-        query->mapToWorld(next_x, next_y, bx, by);
-        const auto allowed = [&](const mas2027_nav_executor::TerrainSampler& sample) {
-            return mas2027_nav_executor::directed_terrain_edge_allowed(
-                sample, {ax, ay}, {bx, by}, cfg, 0.5 * query->resolution());
-        };
-        if ((live_direction && !allowed(live_direction)) ||
-            (history_direction && !allowed(history_direction))) {
-            ++edge_stats->direction;
-            note_reject(next_x, next_y, "slope_direction");
-            return false;
-        }
-        return true;
-    };
-    const double goal_distance = std::hypot(goal_rog.pose.position.x - start_rog.pose.position.x,
-        goal_rog.pose.position.y - start_rog.pose.position.y);
-    bool defer_direct_goal = false;
-    if (goal_inside && remembered && goal_distance > goal_approach_max_shorten_) {
-        unsigned int hx = 0U, hy = 0U;
-        defer_direct_goal =
-            remembered->worldToMap(goal_rog.pose.position.x, goal_rog.pose.position.y, hx, hy) &&
-            remembered->isFree(hx, hy) &&
-            !smacTraversableCost(query->value(gx, gy), allow_unknown_);
-    }
-    // A remembered-free destination can be temporarily occupied in the live
-    // rolling window. Plan a reachable observed subgoal until the robot nears
-    // it; do not promote a distant, transient ejection to the mission endpoint.
-    // The live map remains authoritative for every planned local segment.
-    if (defer_direct_goal) {
-        RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-            "[MincoPlanner] Goal (%.2f,%.2f) is free in the accumulated map but "
-            "blocked in the live window; deferring endpoint ejection until closer.",
-            goal_rog.pose.position.x, goal_rog.pose.position.y);
-    }
-    if (goal_inside && !defer_direct_goal) {
-        nav_msgs::msg::Path direct_plan;
-        direct_plan.header.stamp = rclcpp::Clock().now();
-        direct_plan.header.frame_id = mode_context.outputFrame();
-        if (makePlanOnQuery(start_rog.pose, goal_rog.pose, query, mode_context.outputFrame(),
-                "ROGMap", tolerance_, cancel_checker, direct_plan, latest_global_path,
-                online_edge)) {
-            committed_online_subgoal_.reset();
-            committed_online_from_history_ = false;
-            suspended_history_subgoal_.reset();
-            return true;
-        }
-        RCLCPP_WARN(logger_, "[MincoPlanner] Exploration goal direct search failed; "
-                             "see endpoint diagnostics above; fallback to a reachable "
-                             "observed subgoal.");
-        RCLCPP_WARN(logger_,
-            "[MincoPlanner] Online edge rejections: live_side=%zu "
-            "remembered_cell=%zu "
-            "remembered_height_clearance=%zu nearest_to_goal=(%.2f,%.2f) "
-            "%.2f m reason=%s",
-            edge_stats->live_side, edge_stats->remembered_cell, edge_stats->remembered_clearance,
-            edge_stats->best_x, edge_stats->best_y, edge_stats->best_distance,
-            edge_stats->best_reason);
-
-        // Direct search also tries the line approach and radial ejection. If the
-        // live goal is blocked and neither exists, the fallback search must not
-        // keep driving toward that obstacle. B1 confirmation distinguishes a
-        // terminally invalid goal from a transient blockage that should be retried.
-        if (use_smac_ && smac_) {
-            const unsigned char requested_goal_cost = query->value(gx, gy);
-            if (!smacTraversableCost(requested_goal_cost, allow_unknown_)) {
-                const double primary = smac_->minimumClearance();
-                const double relaxed =
-                    relaxed_minimum_clearance_ > 0.0 && relaxed_minimum_clearance_ < primary
-                        ? relaxed_minimum_clearance_
-                        : primary;
-                if (hasCompleteApproachWindow(query, goal_rog.pose, goal_approach_max_shorten_) &&
-                    knownBlockedWithoutEjection(query, start_rog.pose, goal_rog.pose, relaxed,
-                        allow_unknown_, goal_approach_max_shorten_)) {
-                    unsigned int hx = 0U, hy = 0U;
-                    const bool confirmed = remembered &&
-                                           remembered->worldToMap(goal_rog.pose.position.x,
-                                               goal_rog.pose.position.y, hx, hy) &&
-                                           remembered->value(hx, hy) == 254U;
-                    last_goal_invalid_ = confirmed;
-                    last_goal_blocked_retryable_ = !confirmed;
-                    RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-                        "[MincoPlanner] Requested goal (%.2f,%.2f) is blocked in the "
-                        "live map "
-                        "(cost=%u, clearance=%.3f), with no safe approach/ejection "
-                        "within %.2f m; "
-                        "%s instead of exploring toward the obstacle.",
-                        goal_rog.pose.position.x, goal_rog.pose.position.y,
-                        static_cast<unsigned int>(requested_goal_cost),
-                        query->query({goal_rog.pose.position.x, goal_rog.pose.position.y, 0.0})
-                            .distance,
-                        goal_approach_max_shorten_,
-                        confirmed ? "declaring the confirmed goal invalid"
-                                  : "stopping and retrying");
-                    return false;
-                }
-            }
-        }
-    }
-
-    // Direct goal search failed. The fallback path below is a rolling subgoal,
-    // not a replacement for the mission goal, so it must not inherit the direct
-    // approach/ejection endpoint flag.
-    last_goal_shifted_ = false;
-
-    const unsigned int nx = query->sizeX();
-    const unsigned int ny = query->sizeY();
-    if (nx == 0U || ny == 0U) {
-        RCLCPP_ERROR(logger_, "[MincoPlanner] ROGMap boundary search failed: empty ROGMap.");
-        return false;
-    }
-
-    std::vector<unsigned char> costs;
-    const size_t map_size = static_cast<size_t>(nx) * static_cast<size_t>(ny);
-    if (!query->copyValues(costs) || costs.size() != map_size) {
-        RCLCPP_ERROR(logger_, "[MincoPlanner] ROGMap boundary search failed: "
-                              "cannot copy ROGMap values.");
-        return false;
-    }
-
-    const auto index_of = [nx](unsigned int x, unsigned int y) {
-        return static_cast<size_t>(y) * static_cast<size_t>(nx) + static_cast<size_t>(x);
-    };
-
-    const bool allow_unknown = !mode_context.explorationUnknownAsOccupied();
-    // The fallback route must obey the same clearance gate as the direct SMAC
-    // search, rather than checking only its endpoint and leaving MINCO to reject
-    // a tight route.
-    const double route_clearance = use_smac_ && smac_ ? smac_->minimumClearance() : 0.0;
-    std::vector<int8_t> traversability(map_size, -1);
-    const auto traversable = [&](size_t idx) {
-        if (traversability[idx] >= 0)
-            return traversability[idx] != 0;
-        bool allowed = smacTraversableCost(costs[idx], allow_unknown);
-        if (allowed)
-            allowed = online_edge(static_cast<unsigned int>(idx % nx),
-                static_cast<unsigned int>(idx / nx), static_cast<unsigned int>(idx % nx),
-                static_cast<unsigned int>(idx / nx));
-        if (allowed && route_clearance > 0.0) {
-            double wx = 0.0, wy = 0.0;
-            query->mapToWorld(
-                static_cast<unsigned int>(idx % nx), static_cast<unsigned int>(idx / nx), wx, wy);
-            const auto field = query->query({wx, wy, 0.0});
-            allowed = field.ok && std::isfinite(field.distance) &&
-                      static_cast<float>(field.distance) >= static_cast<float>(route_clearance);
-        }
-        traversability[idx] = allowed ? 1 : 0;
-        return allowed;
-    };
-
-    const size_t start_idx = index_of(sx, sy);
-    if (!smacTraversableCost(costs[start_idx], allow_unknown)) {
-        projectStartToFreeCell(query, sx, sy);
-    }
-
-    const double resolution = std::max(1e-6, query->resolution());
-
-    struct QueueNode {
-        size_t idx{0};
-        double cost{0.0};
-        bool operator>(const QueueNode& other) const {
-            return cost > other.cost;
-        }
-    };
-
-    std::vector<double> dist(map_size, std::numeric_limits<double>::infinity());
-    std::vector<int> parent(map_size, -1);
-    std::vector<uint8_t> closed(map_size, 0U);
-    std::priority_queue<QueueNode, std::vector<QueueNode>, std::greater<QueueNode>> open;
-
-    const size_t updated_start_idx = index_of(sx, sy);
-    if (!smacTraversableCost(costs[updated_start_idx], allow_unknown)) {
-        RCLCPP_ERROR(
-            logger_, "[MincoPlanner] EXPLORATION start cell is not traversable in ROGMap.");
-        return false;
-    }
-    dist[updated_start_idx] = 0.0;
-    open.push(QueueNode{updated_start_idx, 0.0});
-
-    const Eigen::Vector2d start_xy(start_rog.pose.position.x, start_rog.pose.position.y);
-    const double snapshot_stamp = query->snapshotStampSeconds();
-    constexpr double subgoal_reached_distance = 0.40;
-    if (suspended_history_subgoal_ &&
-        (!std::isfinite(snapshot_stamp) || snapshot_stamp <= 0.0 ||
-            snapshot_stamp < suspended_history_stamp_ ||
-            snapshot_stamp - suspended_history_stamp_ > 8.0 ||
-            (start_xy - *suspended_history_subgoal_).norm() <= subgoal_reached_distance)) {
-        suspended_history_subgoal_.reset();
-    }
-    const auto recently_completed = [this, snapshot_stamp](const Eigen::Vector2d& candidate) {
-        const bool completed = std::any_of(completed_online_subgoals_.begin(),
-            completed_online_subgoals_.end(), [&candidate](const Eigen::Vector2d& completed) {
-                return (candidate - completed).norm() < 0.80;
-            });
-        const bool failed =
-            std::any_of(failed_online_subgoals_.begin(), failed_online_subgoals_.end(),
-                [&candidate, snapshot_stamp](const FailedOnlineSubgoal& entry) {
-                    return std::isfinite(snapshot_stamp) && snapshot_stamp >= entry.stamp &&
-                           snapshot_stamp - entry.stamp < 30.0 &&
-                           (candidate - entry.position).norm() < 1.20;
-                });
-        // The rolling window cannot see past a dead end, so its greedy
-        // candidates would lead straight back in. Exclude the area for this
-        // mission goal.
-        const bool dead_end = std::any_of(dead_ends_.begin(), dead_ends_.end(),
-            [&candidate, snapshot_stamp](const FailedOnlineSubgoal& entry) {
-                return std::isfinite(snapshot_stamp) && snapshot_stamp >= entry.stamp &&
-                       snapshot_stamp - entry.stamp < kDeadEndMemoryS &&
-                       (candidate - entry.position).norm() < kDeadEndRadius;
-            });
-        return completed || failed || dead_end;
-    };
-    const auto reject_subgoal = [this, snapshot_stamp](bool lost_live_connectivity) {
-        if (!committed_online_subgoal_)
-            return;
-        if (committed_online_from_history_ && lost_live_connectivity) {
-            suspended_history_subgoal_ = *committed_online_subgoal_;
-            suspended_history_stamp_ = snapshot_stamp;
-            RCLCPP_WARN(logger_,
-                "[MincoPlanner] Accumulated-route subgoal (%.2f, %.2f) "
-                "lost live connectivity; holding its direction for up to 8 s.",
-                committed_online_subgoal_->x(), committed_online_subgoal_->y());
-        } else if (std::isfinite(snapshot_stamp) && snapshot_stamp > 0.0) {
-            failed_online_subgoals_.push_back({*committed_online_subgoal_, snapshot_stamp});
-            if (failed_online_subgoals_.size() > 64U) {
-                failed_online_subgoals_.erase(failed_online_subgoals_.begin());
-            }
-            RCLCPP_WARN(logger_,
-                "[MincoPlanner] Exploration subgoal (%.2f, %.2f) "
-                "%s; avoiding its 1.20 m area for 30 s.",
-                committed_online_subgoal_->x(), committed_online_subgoal_->y(),
-                lost_live_connectivity ? "lost live connectivity" : "stalled");
-        }
-        committed_online_subgoal_.reset();
-        committed_online_from_history_ = false;
-    };
-    const auto complete_subgoal = [this]() {
-        completed_online_subgoals_.push_back(*committed_online_subgoal_);
-        if (completed_online_subgoals_.size() > 64U) {
-            completed_online_subgoals_.erase(completed_online_subgoals_.begin());
-        }
-        committed_online_subgoal_.reset();
-        committed_online_from_history_ = false;
-    };
-    if (committed_online_subgoal_) {
-        const double remaining = (start_xy - *committed_online_subgoal_).norm();
-        if (remaining <= subgoal_reached_distance) {
-            complete_subgoal();
-        } else if (std::isfinite(snapshot_stamp) && snapshot_stamp > 0.0) {
-            if (snapshot_stamp < committed_online_progress_stamp_ ||
-                remaining < committed_online_best_distance_ - 0.20) {
-                committed_online_best_distance_ = remaining;
-                committed_online_progress_stamp_ = snapshot_stamp;
-            } else if (snapshot_stamp - committed_online_progress_stamp_ > 8.0) {
-                RCLCPP_WARN(logger_,
-                    "[MincoPlanner] Exploration subgoal (%.2f, %.2f) "
-                    "made no 0.20 m progress for 8 s; trying another observed "
-                    "frontier.",
-                    committed_online_subgoal_->x(), committed_online_subgoal_->y());
-                reject_subgoal(false);
-            }
-        }
-    }
-    const auto holds_history_direction = [this, &start_xy](const Eigen::Vector2d& candidate) {
-        if (!suspended_history_subgoal_)
-            return true;
-        const Eigen::Vector2d forward = *suspended_history_subgoal_ - start_xy;
-        const Eigen::Vector2d step = candidate - start_xy;
-        return forward.norm() <= 1e-6 || step.norm() <= 1e-6 ||
-               step.dot(forward) >= 0.10 * step.norm() * forward.norm();
-    };
-    const Eigen::Vector2d goal_dir =
-        (Eigen::Vector2d(goal_rog.pose.position.x, goal_rog.pose.position.y) - start_xy);
-    Eigen::Vector2d goal_dir_norm = Eigen::Vector2d::Zero();
-    if (goal_dir.norm() > 1e-6) {
-        goal_dir_norm = goal_dir.normalized();
-    }
-
-    size_t best_idx = map_size;
-    double best_score = std::numeric_limits<double>::infinity();
-    const int offsets[8][2] = {
-        {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
-
-    while (!open.empty()) {
-        if (cancel_checker && cancel_checker()) {
-            return false;
-        }
-        const QueueNode current = open.top();
-        open.pop();
-        if (closed[current.idx]) {
-            continue;
-        }
-        closed[current.idx] = 1U;
-
-        const unsigned int cx = static_cast<unsigned int>(current.idx % nx);
-        const unsigned int cy = static_cast<unsigned int>(current.idx / nx);
-        // Advance through observed free space even when the sensor's free region
-        // does not reach the rolling window boundary. Unknown cells are obstacles
-        // in the online profile, including in the distance field.
-        double wx = 0.0, wy = 0.0;
-        query->mapToWorld(cx, cy, wx, wy);
-        const Eigen::Vector2d candidate(wx, wy);
-        const Eigen::Vector2d goal_xy(goal_rog.pose.position.x, goal_rog.pose.position.y);
-        const double remaining = (candidate - goal_xy).norm();
-        double score = remaining + 0.15 * current.cost;
-        if (mode_context.explorationPreferGoalDirection() && goal_dir_norm.norm() > 1e-6) {
-            const auto direction = candidate - start_xy;
-            if (direction.norm() > 1e-6)
-                score += 0.2 * (1.0 - direction.normalized().dot(goal_dir_norm));
-        }
-        const double minimum_advance = std::max(0.5, 2.0 * tolerance_);
-        if (!recently_completed(candidate) && holds_history_direction(candidate) &&
-            (candidate - start_xy).norm() >= minimum_advance && remaining < goal_dir.norm() - 0.1 &&
-            score < best_score) {
-            const auto clearance = query->query({wx, wy, 0.0});
-            if (clearance.ok && std::isfinite(clearance.distance) &&
-                clearance.distance >= online_subgoal_clearance_) {
-                const double preferred_score = score + target_height_penalty(wx, wy);
-                if (preferred_score < best_score) {
-                    best_score = preferred_score;
-                    best_idx = current.idx;
-                }
-            }
-        }
-
-        for (const auto& offset : offsets) {
-            const int nx_i = static_cast<int>(cx) + offset[0];
-            const int ny_i = static_cast<int>(cy) + offset[1];
-            if (nx_i < 0 || ny_i < 0 || nx_i >= static_cast<int>(nx) ||
-                ny_i >= static_cast<int>(ny)) {
-                continue;
-            }
-            const unsigned int nbx = static_cast<unsigned int>(nx_i);
-            const unsigned int nby = static_cast<unsigned int>(ny_i);
-            const size_t nb_idx = index_of(nbx, nby);
-            if (closed[nb_idx] || !traversable(nb_idx)) {
-                continue;
-            }
-            if (!online_edge(cx, cy, nbx, nby))
-                continue;
-            const bool diagonal = std::abs(offset[0]) + std::abs(offset[1]) == 2;
-            if (diagonal && (!traversable(index_of(nbx, cy)) || !traversable(index_of(cx, nby))))
-                continue;
-            const double step = (diagonal ? 1.41421356237 : 1.0) * resolution;
-            double nb_wx = 0.0, nb_wy = 0.0;
-            query->mapToWorld(nbx, nby, nb_wx, nb_wy);
-            const double next_dist = current.cost + step;
-            if (next_dist < dist[nb_idx]) {
-                dist[nb_idx] = next_dist;
-                parent[nb_idx] = static_cast<int>(current.idx);
-                open.push(QueueNode{nb_idx, next_dist});
-            }
-        }
-    }
-
-    // The session map remembers corridors after they leave the rolling window.
-    // Use a known-free route to the mission goal to choose the next waypoint;
-    // only the live search above may authorize the segment sent to the robot.
-    // In particular, a short Euclidean step toward a previously seen dead end
-    // must not outrank the beginning of a longer corridor around the wall.
-    size_t remembered_candidate_idx = map_size;
-    if (remembered && use_smac_ && smac_) {
-        unsigned int hsx = 0U, hsy = 0U, hgx = 0U, hgy = 0U;
-        if (remembered->worldToMap(start_xy.x(), start_xy.y(), hsx, hsy) &&
-            remembered->worldToMap(goal_position.x, goal_position.y, hgx, hgy) &&
-            remembered->isFree(hsx, hsy) && remembered->isFree(hgx, hgy)) {
-            const double clearance = smac_->minimumClearance();
-            constexpr double endpoint_shift = 0.6;
-            if (projectStartToSearchableCell(remembered, hsx, hsy, clearance, endpoint_shift) &&
-                projectStartToSearchableCell(remembered, hgx, hgy, clearance, endpoint_shift)) {
-                smac_->setMap(remembered);
-                smac_->setESDFQuery(remembered);
-                smac_->setEdgeFilter([remembered, history_direction, cfg = directed_terrain_](
-                                         unsigned int ax, unsigned int ay, unsigned int bx,
-                                         unsigned int by) {
-                    double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
-                    remembered->mapToWorld(ax, ay, x1, y1);
-                    remembered->mapToWorld(bx, by, x2, y2);
-                    return remembered->terrainTransition(x1, y1, x2, y2) &&
-                           mas2027_nav_executor::directed_terrain_edge_allowed(history_direction,
-                               {x1, y1}, {x2, y2}, cfg, 0.5 * remembered->resolution());
-                });
-                mas2027_nav_executor::smac::SmacPlanner2DSimple::CoordinateVector route;
-                if (smac_->createPath(hsx, hsy, hgx, hgy, route, cancel_checker)) {
-                    // SMAC returns goal-to-start. The first live-reachable point is the
-                    // farthest safe lookahead near the remembered route. The cumulative
-                    // and live clearance fields can differ, so permit a small lateral
-                    // offset instead of requiring the same grid center in both maps.
-                    constexpr double route_corridor = 0.45;
-                    const int corridor_cells =
-                        static_cast<int>(std::ceil(route_corridor / resolution));
-                    for (const auto& cell : route) {
-                        double wx = 0.0, wy = 0.0;
-                        remembered->mapToWorld(static_cast<unsigned int>(cell.x),
-                            static_cast<unsigned int>(cell.y), wx, wy);
-                        unsigned int lx = 0U, ly = 0U;
-                        if (!query->worldToMap(wx, wy, lx, ly))
-                            continue;
-                        double nearest = std::numeric_limits<double>::infinity();
-                        size_t route_idx = map_size;
-                        for (int dy = -corridor_cells; dy <= corridor_cells; ++dy) {
-                            for (int dx = -corridor_cells; dx <= corridor_cells; ++dx) {
-                                const int cx = static_cast<int>(lx) + dx;
-                                const int cy = static_cast<int>(ly) + dy;
-                                if (cx < 0 || cy < 0 || cx >= static_cast<int>(nx) ||
-                                    cy >= static_cast<int>(ny))
-                                    continue;
-                                const size_t live_idx = index_of(
-                                    static_cast<unsigned int>(cx), static_cast<unsigned int>(cy));
-                                if (!closed[live_idx])
-                                    continue;
-                                double candidate_x = 0.0, candidate_y = 0.0;
-                                query->mapToWorld(static_cast<unsigned int>(cx),
-                                    static_cast<unsigned int>(cy), candidate_x, candidate_y);
-                                const Eigen::Vector2d candidate(candidate_x, candidate_y);
-                                const double offset =
-                                    std::hypot(candidate_x - wx, candidate_y - wy);
-                                if (offset > route_corridor || offset >= nearest ||
-                                    (candidate - start_xy).norm() <
-                                        std::max(0.5, 2.0 * tolerance_) ||
-                                    recently_completed(candidate))
-                                    continue;
-                                const auto field = query->query({candidate_x, candidate_y, 0.0});
-                                if (!field.ok || !std::isfinite(field.distance) ||
-                                    field.distance < online_subgoal_clearance_)
-                                    continue;
-                                nearest = offset;
-                                route_idx = live_idx;
-                            }
-                        }
-                        if (route_idx < map_size) {
-                            best_idx = route_idx;
-                            remembered_candidate_idx = route_idx;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Farthest point of an accumulated-map route that the live search reached.
-    // Only the live search authorizes the segment actually sent to the robot.
-    // Transit waypoints may revisit completed/dead-end areas while backing out;
-    // exclusions still apply to the final history frontier target.
-    const auto live_lookahead = [&](const std::vector<Eigen::Vector2d>& target_to_start) {
-        constexpr double route_corridor = 0.45;
-        const int corridor_cells = static_cast<int>(std::ceil(route_corridor / resolution));
-        for (const auto& point : target_to_start) {
-            unsigned int lx = 0U, ly = 0U;
-            if (!query->worldToMap(point.x(), point.y(), lx, ly))
-                continue;
-            double nearest = std::numeric_limits<double>::infinity();
-            size_t route_idx = map_size;
-            for (int dy = -corridor_cells; dy <= corridor_cells; ++dy) {
-                for (int dx = -corridor_cells; dx <= corridor_cells; ++dx) {
-                    const int cx = static_cast<int>(lx) + dx, cy = static_cast<int>(ly) + dy;
-                    if (cx < 0 || cy < 0 || cx >= static_cast<int>(nx) ||
-                        cy >= static_cast<int>(ny)) {
-                        continue;
-                    }
-                    const size_t live_idx =
-                        index_of(static_cast<unsigned int>(cx), static_cast<unsigned int>(cy));
-                    if (!closed[live_idx])
-                        continue;
-                    double candidate_x = 0.0, candidate_y = 0.0;
-                    query->mapToWorld(static_cast<unsigned int>(cx), static_cast<unsigned int>(cy),
-                        candidate_x, candidate_y);
-                    const Eigen::Vector2d candidate(candidate_x, candidate_y);
-                    const double offset = (candidate - point).norm();
-                    if (offset > route_corridor || offset >= nearest ||
-                        (candidate - start_xy).norm() < 0.5)
-                        continue;
-                    const auto field = query->query({candidate_x, candidate_y, 0.0});
-                    if (!field.ok || !std::isfinite(field.distance) ||
-                        field.distance < online_subgoal_clearance_)
-                        continue;
-                    nearest = offset;
-                    route_idx = live_idx;
-                }
-            }
-            if (route_idx < map_size)
-                return route_idx;
-        }
-        return map_size;
-    };
-    const auto history_route = [&](std::optional<Eigen::Vector2d> fixed_target)
-        -> std::optional<mas2027_nav_executor::HistoryFrontierRoute> {
-        if (!remembered)
-            return std::nullopt;
-        mas2027_nav_executor::HistoryFrontierQuery request;
-        request.start = start_xy;
-        request.goal = Eigen::Vector2d(goal_position.x, goal_position.y);
-        request.route_clearance = route_clearance;
-        request.height_clearance = target_height_clearance_;
-        request.target_clearance = online_subgoal_clearance_;
-        request.minimum_advance = kDeadEndRadius + 0.5;
-        request.excluded = recently_completed;
-        request.fixed_target = fixed_target;
-        request.directed_terrain = directed_terrain_;
-        return mas2027_nav_executor::findHistoryFrontierRoute(*remembered, request);
-    };
-    if (recovery_target_) {
-        const bool reached = (start_xy - *recovery_target_).norm() <= kRecoveryReachedDistance;
-        const bool expired = !std::isfinite(snapshot_stamp) || snapshot_stamp < recovery_stamp_ ||
-                             snapshot_stamp - recovery_stamp_ > kRecoveryTimeoutS;
-        const auto route = reached || expired ? std::nullopt : history_route(*recovery_target_);
-        const size_t idx = route ? live_lookahead(route->target_to_start) : map_size;
-        if (idx < map_size) {
-            best_idx = idx;
-            remembered_candidate_idx = idx;
-        } else {
-            RCLCPP_INFO(logger_, "[MincoPlanner] Dead-end escape toward (%.2f, %.2f) %s.",
-                recovery_target_->x(), recovery_target_->y(),
-                reached ? "reached its frontier" : (expired ? "timed out" : "lost its route"));
-            recovery_target_.reset();
-        }
-    }
-
-    // Preserve the current observed waypoint while it is still connected to
-    // the robot in this map snapshot. A better-scoring point on the other side
-    // of a wall must not reverse the robot on every rolling-map update.
-    if (committed_online_subgoal_) {
-        unsigned int cx = 0U, cy = 0U;
-        if (query->worldToMap(
-                committed_online_subgoal_->x(), committed_online_subgoal_->y(), cx, cy)) {
-            const size_t committed_idx = index_of(cx, cy);
-            const auto field =
-                query->query({committed_online_subgoal_->x(), committed_online_subgoal_->y(), 0.0});
-            if (closed[committed_idx] && field.ok && std::isfinite(field.distance) &&
-                field.distance >= online_subgoal_clearance_) {
-                bool advance_known_route = false;
-                if (committed_online_from_history_ && remembered_candidate_idx < map_size &&
-                    remembered_candidate_idx != committed_idx && !suspended_history_subgoal_) {
-                    double next_x = 0.0, next_y = 0.0;
-                    query->mapToWorld(static_cast<unsigned int>(remembered_candidate_idx % nx),
-                        static_cast<unsigned int>(remembered_candidate_idx / nx), next_x, next_y);
-                    const Eigen::Vector2d previous = *committed_online_subgoal_ - start_xy;
-                    const Eigen::Vector2d next = Eigen::Vector2d(next_x, next_y) - start_xy;
-                    // Slide a waypoint forward on an already known route as the live
-                    // window advances. Keeping its old endpoint until arrival makes
-                    // goal-approach braking stop at every intermediate waypoint.
-                    // Ordinary exploration commitments and reversals remain latched.
-                    advance_known_route = next.norm() >= previous.norm() + .5 &&
-                                          next.dot(previous) >= .8 * next.norm() * previous.norm();
-                    if (advance_known_route) {
-                        RCLCPP_INFO_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-                            "[MincoPlanner] Advancing accumulated-route lookahead from "
-                            "(%.2f, %.2f) "
-                            "to (%.2f, %.2f) before intermediate-goal braking.",
-                            committed_online_subgoal_->x(), committed_online_subgoal_->y(), next_x,
-                            next_y);
-                    }
-                }
-                if (!advance_known_route)
-                    best_idx = committed_idx;
-            } else {
-                reject_subgoal(true);
-            }
-        } else {
-            reject_subgoal(true);
-        }
-    }
-
-    // A previously valid accumulated route can disappear for a few snapshots.
-    // The ordinary Euclidean candidate was scored before the commitment was
-    // checked, so reject an immediate reversal after a live-map invalidation.
-    if (best_idx < map_size && best_idx != remembered_candidate_idx) {
-        double candidate_x = 0.0, candidate_y = 0.0;
-        query->mapToWorld(static_cast<unsigned int>(best_idx % nx),
-            static_cast<unsigned int>(best_idx / nx), candidate_x, candidate_y);
-        const Eigen::Vector2d candidate(candidate_x, candidate_y);
-        if (recently_completed(candidate) || !holds_history_direction(candidate)) {
-            best_idx = map_size;
-        }
-    }
-
-    if (best_idx >= map_size) {
-        // A wall can hide the destination while every safe first step around it
-        // temporarily increases the Euclidean goal distance. In that case move
-        // toward an observed, reachable standoff from an unknown boundary. The
-        // unknown cells guide exploration; neither the route nor its endpoint may
-        // enter them. Propagate through known free cells so a frontier on the far
-        // side of a wall does not attract a candidate through that wall.
-        constexpr double frontier_standoff = 0.85;
-        std::vector<double> frontier_dist(map_size, std::numeric_limits<double>::infinity());
-        std::priority_queue<QueueNode, std::vector<QueueNode>, std::greater<QueueNode>>
-            frontier_open;
-        // In the online launch UNKNOWN is deliberately assigned cost 254, the
-        // same cost as a wall. Use the projection's cell type to distinguish them.
-        const bool have_live_types = semantic && semantic->types.size() == map_size;
-        const auto is_unknown = [&](size_t idx) {
-            const bool live_unknown =
-                have_live_types
-                    ? semantic->types[idx] == static_cast<uint8_t>(rog_map::CellType::UNKNOWN)
-                    : costs[idx] == 255U;
-            if (!live_unknown || !remembered)
-                return live_unknown;
-            double wx = 0.0, wy = 0.0;
-            query->mapToWorld(
-                static_cast<unsigned int>(idx % nx), static_cast<unsigned int>(idx / nx), wx, wy);
-            unsigned int hx = 0U, hy = 0U;
-            return !remembered->worldToMap(wx, wy, hx, hy) || remembered->value(hx, hy) == 255U;
-        };
-        for (size_t idx = 0; idx < map_size; ++idx) {
-            if (!smacTraversableCost(costs[idx], false))
-                continue;
-            const unsigned int x = static_cast<unsigned int>(idx % nx);
-            const unsigned int y = static_cast<unsigned int>(idx / nx);
-            if (!online_edge(x, y, x, y))
-                continue;
-            for (size_t direction = 0; direction < 4U; ++direction) {
-                const auto& offset = offsets[direction];
-                const int near_x = static_cast<int>(x) + offset[0];
-                const int near_y = static_cast<int>(y) + offset[1];
-                if (near_x < 0 || near_y < 0 || near_x >= static_cast<int>(nx) ||
-                    near_y >= static_cast<int>(ny))
-                    continue;
-                if (is_unknown(index_of(
-                        static_cast<unsigned int>(near_x), static_cast<unsigned int>(near_y)))) {
-                    frontier_dist[idx] = 0.0;
-                    frontier_open.push(QueueNode{idx, 0.0});
-                    break;
-                }
-            }
-        }
-        while (!frontier_open.empty()) {
-            if (cancel_checker && cancel_checker())
-                return false;
-            const QueueNode current = frontier_open.top();
-            frontier_open.pop();
-            if (current.cost > frontier_dist[current.idx] || current.cost > frontier_standoff)
-                continue;
-            const unsigned int cx = static_cast<unsigned int>(current.idx % nx);
-            const unsigned int cy = static_cast<unsigned int>(current.idx / nx);
-            for (const auto& offset : offsets) {
-                const int next_x = static_cast<int>(cx) + offset[0];
-                const int next_y = static_cast<int>(cy) + offset[1];
-                if (next_x < 0 || next_y < 0 || next_x >= static_cast<int>(nx) ||
-                    next_y >= static_cast<int>(ny))
-                    continue;
-                const unsigned int x = static_cast<unsigned int>(next_x);
-                const unsigned int y = static_cast<unsigned int>(next_y);
-                const size_t idx = index_of(x, y);
-                if (!smacTraversableCost(costs[idx], false) || !online_edge(cx, cy, x, y))
-                    continue;
-                const bool diagonal = std::abs(offset[0]) + std::abs(offset[1]) == 2;
-                if (diagonal && (!smacTraversableCost(costs[index_of(x, cy)], false) ||
-                                    !smacTraversableCost(costs[index_of(cx, y)], false)))
-                    continue;
-                const double next_dist =
-                    current.cost + (diagonal ? 1.41421356237 : 1.0) * resolution;
-                if (next_dist < frontier_dist[idx] && next_dist <= frontier_standoff) {
-                    frontier_dist[idx] = next_dist;
-                    frontier_open.push(QueueNode{idx, next_dist});
-                }
-            }
-        }
-
-        double best_frontier_score = std::numeric_limits<double>::infinity();
-        const double minimum_advance = std::max(0.5, 2.0 * tolerance_);
-        for (size_t idx = 0; idx < map_size; ++idx) {
-            if (!closed[idx] || frontier_dist[idx] > frontier_standoff)
-                continue;
-            double wx = 0.0, wy = 0.0;
-            query->mapToWorld(
-                static_cast<unsigned int>(idx % nx), static_cast<unsigned int>(idx / nx), wx, wy);
-            const Eigen::Vector2d candidate(wx, wy);
-            if ((candidate - start_xy).norm() < minimum_advance)
-                continue;
-            if (recently_completed(candidate))
-                continue;
-            if (!holds_history_direction(candidate))
-                continue;
-            const auto clearance = query->query({wx, wy, 0.0});
-            if (!clearance.ok || !std::isfinite(clearance.distance) ||
-                clearance.distance < online_subgoal_clearance_)
-                continue;
-            const double score = frontier_dist[idx] +
-                                 0.25 * (candidate - Eigen::Vector2d(goal_rog.pose.position.x,
-                                                         goal_rog.pose.position.y))
-                                            .norm() +
-                                 0.15 * dist[idx] + target_height_penalty(wx, wy);
-            if (score < best_frontier_score) {
-                best_frontier_score = score;
-                best_idx = idx;
-            }
-        }
-        if (best_idx >= map_size && !recovery_target_) {
-            // No live candidate and no live frontier: the robot is in a dead end
-            // the rolling window cannot see out of. Back out along the accumulated
-            // map to the best reachable frontier and stop re-entering this area.
-            if (std::isfinite(snapshot_stamp) && snapshot_stamp > 0.0) {
-                dead_ends_.push_back({start_xy, snapshot_stamp});
-                if (dead_ends_.size() > 32U)
-                    dead_ends_.erase(dead_ends_.begin());
-                const auto route = history_route(std::nullopt);
-                const size_t idx = route ? live_lookahead(route->target_to_start) : map_size;
-                if (idx < map_size) {
-                    recovery_target_ = route->target;
-                    recovery_stamp_ = snapshot_stamp;
-                    best_idx = idx;
-                    remembered_candidate_idx = idx;
-                    suspended_history_subgoal_.reset();
-                    RCLCPP_WARN(logger_,
-                        "[MincoPlanner] Dead end at (%.2f, %.2f): no live progress or "
-                        "frontier; escaping along the accumulated map to frontier (%.2f, "
-                        "%.2f), "
-                        "route %.1f m.",
-                        start_xy.x(), start_xy.y(), route->target.x(), route->target.y(),
-                        static_cast<double>(route->target_to_start.size()) *
-                            remembered->resolution());
-                } else {
-                    dead_ends_.pop_back();
-                }
-            }
-        }
-        if (best_idx >= map_size) {
-            if (suspended_history_subgoal_) {
-                RCLCPP_WARN_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-                    "[MincoPlanner] Accumulated-route direction hold "
-                    "has no live-safe forward "
-                    "subgoal; stopping this refresh rather than "
-                    "reversing toward a stale frontier.");
-            } else {
-                RCLCPP_ERROR(logger_,
-                    "[MincoPlanner] Online search has no reachable observed subgoal "
-                    "with safe goal progress or an explorable frontier "
-                    "(route_clearance=%.3f subgoal_clearance=%.3f reachable_cells=%zu "
-                    "live_side=%zu remembered_cell=%zu height_clearance=%zu "
-                    "direction=%zu).",
-                    route_clearance, online_subgoal_clearance_,
-                    static_cast<size_t>(std::count(closed.begin(), closed.end(), uint8_t{1})),
-                    edge_stats->live_side, edge_stats->remembered_cell,
-                    edge_stats->remembered_clearance, edge_stats->direction);
-            }
-            return false;
-        }
-        if (best_idx != remembered_candidate_idx) {
-            double frontier_x = 0.0, frontier_y = 0.0;
-            query->mapToWorld(static_cast<unsigned int>(best_idx % nx),
-                static_cast<unsigned int>(best_idx / nx), frontier_x, frontier_y);
-            RCLCPP_INFO_THROTTLE(logger_, *rclcpp::Clock::make_shared(), 2000,
-                "[MincoPlanner] Goal progress is blocked; advancing to observed "
-                "frontier "
-                "standoff (%.2f, %.2f), %.2f m from unknown, to reveal a route.",
-                frontier_x, frontier_y, frontier_dist[best_idx]);
-        }
-    }
-
-    std::vector<size_t> reversed;
-    for (size_t idx = best_idx;;) {
-        reversed.push_back(idx);
-        if (idx == updated_start_idx) {
-            break;
-        }
-        const int p = parent[idx];
-        if (p < 0) {
-            RCLCPP_ERROR(logger_, "[MincoPlanner] Online subgoal path reconstruction failed.");
-            return false;
-        }
-        idx = static_cast<size_t>(p);
-    }
-
-    latest_global_path.clear();
-    latest_global_path.reserve(reversed.size());
-    for (auto it = reversed.rbegin(); it != reversed.rend(); ++it) {
-        const unsigned int x = static_cast<unsigned int>(*it % nx);
-        const unsigned int y = static_cast<unsigned int>(*it / nx);
-        double wx = 0.0;
-        double wy = 0.0;
-        query->mapToWorld(x, y, wx, wy);
-        geometry_msgs::msg::PoseStamped pose;
-        pose.header.stamp = rclcpp::Clock().now();
-        pose.header.frame_id = mode_context.outputFrame();
-        pose.pose.position.x = wx;
-        pose.pose.position.y = wy;
-        pose.pose.position.z = 0.0;
-        pose.pose.orientation.w = 1.0;
-        latest_global_path.push_back(pose);
-    }
-    if (latest_global_path.size() < 2U)
-        return false;
-    double subgoal_x = 0.0, subgoal_y = 0.0;
-    query->mapToWorld(static_cast<unsigned int>(best_idx % nx),
-        static_cast<unsigned int>(best_idx / nx), subgoal_x, subgoal_y);
-    const Eigen::Vector2d selected(subgoal_x, subgoal_y);
-    const bool new_subgoal = !committed_online_subgoal_ ||
-                             (selected - *committed_online_subgoal_).norm() > query->resolution();
-    if (new_subgoal) {
-        RCLCPP_INFO(logger_,
-            "[MincoPlanner] Committing observed exploration subgoal "
-            "(%.2f, %.2f) until reached or blocked%s.",
-            subgoal_x, subgoal_y,
-            best_idx == remembered_candidate_idx ? " along the accumulated-map route" : "");
-        committed_online_best_distance_ = (selected - start_xy).norm();
-        committed_online_progress_stamp_ = query->snapshotStampSeconds();
-    }
-    if (new_subgoal) {
-        committed_online_from_history_ = best_idx == remembered_candidate_idx;
-    }
-    if (best_idx == remembered_candidate_idx)
-        suspended_history_subgoal_.reset();
-    committed_online_subgoal_ = selected;
-    return true;
-}
-
-bool GlobalPathSearcher::makePlan(const geometry_msgs::msg::Pose& start,
-    const geometry_msgs::msg::Pose& goal, const PlannerModeContext& mode_context, double tolerance,
-    std::function<bool()> cancel_checker, nav_msgs::msg::Path& plan) {
-    std::lock_guard<std::mutex> lock(search_mutex_);
-    std::vector<geometry_msgs::msg::PoseStamped> ignored_path;
-    return makePlanOnQuery(start, goal, mode_context.globalQuery(), mode_context.outputFrame(),
-        "ROGMap", tolerance, cancel_checker, plan, ignored_path);
-}
-
-bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose& start,
-    const geometry_msgs::msg::Pose& goal, const std::shared_ptr<rog_map::MapQueryInterface>& query,
-    const std::string& output_frame, const std::string& failure_source, double tolerance,
-    std::function<bool()> cancel_checker, nav_msgs::msg::Path& plan,
-    std::vector<geometry_msgs::msg::PoseStamped>& latest_global_path,
-    mas2027_nav_executor::smac::SmacPlanner2DSimple::EdgeFilter edge_filter, bool relaxed_search) {
-    if (relaxed_search) {
-        RCLCPP_WARN(logger_,
-            "[MincoPlanner] %s primary global search failed; retrying with relaxed "
-            "minimum clearance %.3f m. Local trajectory gates remain unchanged.",
-            failure_source.c_str(), smac_ ? smac_->minimumClearance() : 0.0);
+void GlobalPathSearcher::configure(
+    const mas2027_nav_executor::SearchConfig& config, rclcpp::Logger logger) {
+    logger_ = std::move(logger);
+    use_smac_ = config.use_smac;
+    astar_.reset();
+    smac_.reset();
+    allow_unknown_ = config.allow_unknown;
+    tolerance_ = config.tolerance;
+    goal_approach_max_shorten_ = config.goal_approach_max_shorten;
+    if (use_smac_) {
+        smac_ = std::make_unique<mas2027_nav_executor::smac::SmacPlanner2DSimple>();
+        smac_->configure(logger_);
+        smac_->setParameters(allow_unknown_, 1000000, static_cast<float>(tolerance_));
+        updateCosts(config);
     } else {
-        last_goal_shifted_ = false;
+        astar_ = std::make_unique<Astar>();
     }
-    bool goal_shifted = false;
-    plan.poses.clear();
-    plan.header.stamp = rclcpp::Clock().now();
-    plan.header.frame_id = output_frame;
-    if (!query) {
-        RCLCPP_ERROR(logger_, "[MincoPlanner] %s query is not available for global planning.",
-            failure_source.c_str());
-        return false;
-    }
+}
 
+void GlobalPathSearcher::updateCosts(const mas2027_nav_executor::SearchConfig& config) {
+    if (!smac_)
+        return;
+    smac_->setESDFParameters(
+        config.use_esdf_cost, config.esdf_weight, config.esdf_decay, config.esdf_max_cost);
+    smac_->setMinimumClearance(config.minimum_clearance);
+}
+
+bool GlobalPathSearcher::plan(const mas2027_nav_executor::PlanningRequest& request,
+    mas2027_nav_executor::GlobalPath& path, std::function<bool()> cancel_checker) {
+    path.clear();
+    last_goal_invalid_ = last_goal_blocked_retryable_ = last_goal_shifted_ = false;
+    const auto& input = request.input;
+    const auto& query = input.prior_query;
+    const auto& output_frame = input.global_frame;
+    if (!query || !input.odometry || !input.planning_to_prior ||
+        request.goal.header.frame_id != output_frame ||
+        input.odometry->header.frame_id != input.frame)
+        return false;
+    geometry_msgs::msg::PoseStamped odom, mapped;
+    odom.header = input.odometry->header;
+    odom.pose = input.odometry->pose.pose;
+    tf2::doTransform(odom, mapped, input.priorTransform());
+    const auto& start = mapped.pose;
+    const auto& goal = request.goal.pose;
+    auto header = request.goal.header;
+    header.stamp = input.odometry->header.stamp;
+    const std::string failure_source = "GlobalMap";
+    bool goal_shifted = false;
     double wx = start.position.x;
     double wy = start.position.y;
     unsigned int mx_start = 0;
@@ -1870,200 +617,48 @@ bool GlobalPathSearcher::makePlanOnQuery(const geometry_msgs::msg::Pose& start,
         "start_cost=%u(%s) goal_world=(%.3f,%.3f) goal_cell=(%u,%u) "
         "goal_cost=%u(%s)",
         failure_source.c_str(), (use_smac_ && smac_) ? "SMAC2D" : "Astar", output_frame.c_str(), nx,
-        ny, query->originX(), query->originY(), query->resolution(), tolerance,
+        ny, query->originX(), query->originY(), query->resolution(), tolerance_,
         allow_unknown_ ? "true" : "false", start.position.x, start.position.y, raw_mx_start,
         raw_my_start, mx_start, my_start, static_cast<unsigned int>(start_cost),
         cellCostLabel(start_cost), search_goal.position.x, search_goal.position.y, mx_goal, my_goal,
         static_cast<unsigned int>(goal_cost), cellCostLabel(goal_cost));
 
-    if (use_smac_ && smac_) {
-        // SMAC 2D 主搜索：query() 即 planningConstraints()
-        // 烘焙的二维有符号距离场（ESDF）， 量纲与旧工程 ROGMap ESDF
-        // 一致，smac_2d.use_esdf_cost 势场偏置可复用；两者同系，无需换算层。
+    mas2027_nav_executor::GridPath cells;
+    bool found = false;
+    if (smac_) {
         smac_->setMap(query);
         smac_->setESDFQuery(query);
-        smac_->setEdgeFilter(edge_filter);
-
-        mas2027_nav_executor::smac::SmacPlanner2DSimple::CoordinateVector smac_path;
-        const bool smac_success =
-            smac_->createPath(mx_start, my_start, mx_goal, my_goal, smac_path, cancel_checker);
-
-        if (!smac_success || smac_path.size() < 2) {
-            RCLCPP_ERROR(logger_,
-                "%s SMAC 2D failed to find path (success=%s, "
-                "path_size=%zu). See endpoint diagnostics below.",
-                failure_source.c_str(), smac_success ? "true" : "false", smac_path.size());
-            if (raw_mx_start != mx_start || raw_my_start != my_start) {
-                logCellDiagnostics(logger_, query, failure_source, "start(raw-before-projection)",
-                    raw_mx_start, raw_my_start, allow_unknown_, smac_->minimumClearance());
-            }
-            logCellDiagnostics(logger_, query, failure_source, "start(used)", mx_start, my_start,
-                allow_unknown_, smac_->minimumClearance());
-            logCellDiagnostics(logger_, query, failure_source, "goal", mx_goal, my_goal,
-                allow_unknown_, smac_->minimumClearance());
-            const double primary_clearance = smac_->minimumClearance();
-            const double relaxed_clearance = relaxed_minimum_clearance_;
-            if (!relaxed_search && relaxed_clearance > 0.0 &&
-                relaxed_clearance + 1.0e-9 < primary_clearance) {
-                smac_->setMinimumClearance(relaxed_clearance);
-                const bool relaxed_ok =
-                    makePlanOnQuery(start, goal, query, output_frame, failure_source, tolerance,
-                        cancel_checker, plan, latest_global_path, edge_filter, true);
-                smac_->setMinimumClearance(primary_clearance);
-                if (relaxed_ok) {
-                    RCLCPP_WARN(logger_,
-                        "[MincoPlanner] %s relaxed global search succeeded at %.3f m "
-                        "(primary %.3f m); the local narrow-corridor gate must still "
-                        "accept the path.",
-                        failure_source.c_str(), relaxed_clearance, primary_clearance);
-                    return true;
-                }
-                RCLCPP_ERROR(logger_,
-                    "[MincoPlanner] %s relaxed global search also failed at %.3f m "
-                    "(primary %.3f m).",
-                    failure_source.c_str(), relaxed_clearance, primary_clearance);
-            }
-            return false;
-        }
-
-        latest_global_path.clear();
-        latest_global_path.reserve(smac_path.size());
-        plan.poses.reserve(smac_path.size());
-
-        // SMAC 输出是 goal -> start，调用方要求 start -> goal。
-        for (auto it = smac_path.rbegin(); it != smac_path.rend(); ++it) {
-            geometry_msgs::msg::PoseStamped pose;
-            pose.header = plan.header;
-
-            double path_wx = 0.0;
-            double path_wy = 0.0;
-            query->mapToWorld(static_cast<unsigned int>(it->x), static_cast<unsigned int>(it->y),
-                path_wx, path_wy);
-
-            pose.pose.position.x = path_wx;
-            pose.pose.position.y = path_wy;
-            pose.pose.position.z = 0.0;
-            pose.pose.orientation.w = 1.0;
-            latest_global_path.push_back(pose);
-            plan.poses.push_back(pose);
-        }
-    } else {
-        if (!astar_) {
-            return false;
-        }
-        astar_->setSize(nx, ny);
-        astar_->setStart(static_cast<int>(mx_start), static_cast<int>(my_start));
-        astar_->setGoal(static_cast<int>(mx_goal), static_cast<int>(my_goal));
-        astar_->setupNavFn(true);
-        std::vector<unsigned char> query_costmap_copy;
-        const size_t map_size = static_cast<size_t>(nx) * static_cast<size_t>(ny);
-        if (!query->copyValues(query_costmap_copy) || query_costmap_copy.size() != map_size) {
-            RCLCPP_ERROR(logger_, "%s Astar failed to copy map values: copied=%zu expected=%zu",
-                failure_source.c_str(), query_costmap_copy.size(), map_size);
-            return false;
-        }
-        astar_->setCostmap(query_costmap_copy.data(), true, allow_unknown_);
-
-        // lab3 is 770x347=267190 cells; the old `int(nx*ny)*9999` overflowed
-        // INT_MAX
-        // (~2.15e9) to a negative budget, so the while loop never ran and even
-        // a 1.2 m free-space goal failed with "Astar failed to find path" in ~1 ms.
-        const int64_t map_cells = static_cast<int64_t>(nx) * static_cast<int64_t>(ny);
-        int64_t max_total_cycles = map_cells;
-        const int cycles_per_step = static_cast<int>(
-            std::max(map_cells / 20, static_cast<int64_t>(nx) + static_cast<int64_t>(ny)));
-        while (max_total_cycles > 0) {
-            if (cancel_checker && cancel_checker()) {
-                return false;
-            }
-            if (!astar_->propNavFnAstar(cycles_per_step, cancel_checker)) {
-                break;
-            }
-            max_total_cycles -= cycles_per_step;
-        }
-
-        if (!astar_->calcPath(nx * ny / 2) || astar_->getPathLen() < 2) {
-            RCLCPP_ERROR(logger_, "%s Astar failed to find path. See endpoint diagnostics below.",
-                failure_source.c_str());
-            if (raw_mx_start != mx_start || raw_my_start != my_start) {
-                logCellDiagnostics(logger_, query, failure_source, "start(raw-before-projection)",
-                    raw_mx_start, raw_my_start, allow_unknown_);
-            }
-            logCellDiagnostics(
-                logger_, query, failure_source, "start(used)", mx_start, my_start, allow_unknown_);
-            logCellDiagnostics(
-                logger_, query, failure_source, "goal", mx_goal, my_goal, allow_unknown_);
-            return false;
-        }
-
-        float* path_x = astar_->getPathX();
-        float* path_y = astar_->getPathY();
-        const int len = astar_->getPathLen();
-
-        latest_global_path.clear();
-        latest_global_path.reserve(len);
-        plan.poses.reserve(len);
-
-        for (int i = 0; i < len; ++i) {
-            geometry_msgs::msg::PoseStamped pose;
-            pose.header = plan.header;
-
-            double path_wx = 0.0;
-            double path_wy = 0.0;
-            query->mapToWorld(static_cast<unsigned int>(path_x[i]),
-                static_cast<unsigned int>(path_y[i]), path_wx, path_wy);
-
-            pose.pose.position.x = path_wx;
-            pose.pose.position.y = path_wy;
-            pose.pose.position.z = 0.0;
-            pose.pose.orientation.w = 1.0;
-            latest_global_path.push_back(pose);
-            plan.poses.push_back(pose);
-        }
+        found = smac_->createPath(mx_start, my_start, mx_goal, my_goal, cells, cancel_checker);
+    } else if (astar_) {
+        found = astar_->createPath(*query, {mx_start, my_start}, {mx_goal, my_goal}, allow_unknown_,
+            cells, cancel_checker);
+    }
+    if (cancel_checker && cancel_checker())
+        return false;
+    if (!found || cells.size() < 2) {
+        RCLCPP_WARN(logger_, "%s %s failed to find a path", failure_source.c_str(),
+            smac_ ? "SMAC 2D" : "Astar");
+        if (raw_mx_start != mx_start || raw_my_start != my_start)
+            logCellDiagnostics(logger_, query, failure_source, "start(raw-before-projection)",
+                raw_mx_start, raw_my_start, allow_unknown_, start_clearance_required);
+        logCellDiagnostics(logger_, query, failure_source, "start(used)", mx_start, my_start,
+            allow_unknown_, start_clearance_required);
+        logCellDiagnostics(logger_, query, failure_source, "goal", mx_goal, my_goal, allow_unknown_,
+            goal_clearance_required);
+        return false;
     }
 
-    // The legacy Astar path cannot filter graph edges during expansion. Keep its
-    // result fail-closed if it crossed a restricted slope boundary.
-    if (edge_filter) {
-        for (size_t i = 1; i < latest_global_path.size(); ++i) {
-            const auto& a = latest_global_path[i - 1].pose.position;
-            const auto& b = latest_global_path[i].pose.position;
-            const double length = std::hypot(b.x - a.x, b.y - a.y);
-            const int steps =
-                std::max(1, static_cast<int>(std::ceil(length / (0.5 * query->resolution()))));
-            unsigned int previous_x = 0, previous_y = 0;
-            if (!query->worldToMap(a.x, a.y, previous_x, previous_y))
-                return false;
-            for (int step = 1; step <= steps; ++step) {
-                const double ratio = static_cast<double>(step) / steps;
-                unsigned int x = 0, y = 0;
-                if (!query->worldToMap(a.x + ratio * (b.x - a.x), a.y + ratio * (b.y - a.y), x, y))
-                    return false;
-                if ((x != previous_x || y != previous_y) &&
-                    !edge_filter(previous_x, previous_y, x, y))
-                    return false;
-                previous_x = x;
-                previous_y = y;
-            }
-        }
+    path.reserve(cells.size());
+    for (const auto& cell : cells) {
+        geometry_msgs::msg::PoseStamped pose;
+        pose.header = header;
+        query->mapToWorld(cell.x, cell.y, pose.pose.position.x, pose.pose.position.y);
+        pose.pose.orientation.w = 1.0;
+        path.push_back(pose);
     }
-
-    if (!plan.poses.empty()) {
-        plan.poses.back().pose.position.x = search_goal.position.x;
-        plan.poses.back().pose.position.y = search_goal.position.y;
-        plan.poses.back().pose.position.z = search_goal.position.z;
-        plan.poses.back().pose.orientation = search_goal.orientation;
-        latest_global_path.back().pose.position.x = search_goal.position.x;
-        latest_global_path.back().pose.position.y = search_goal.position.y;
-        latest_global_path.back().pose.position.z = search_goal.position.z;
-        latest_global_path.back().pose.orientation = search_goal.orientation;
-    }
-
-    const bool success = !plan.poses.empty();
-    if (success) {
-        last_goal_shifted_ = goal_shifted;
-    }
-    return success;
+    path.back().pose = search_goal;
+    last_goal_shifted_ = goal_shifted;
+    return true;
 }
 
 } // namespace minco_planner

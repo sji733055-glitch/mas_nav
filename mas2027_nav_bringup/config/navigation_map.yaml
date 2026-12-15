@@ -1,15 +1,13 @@
-# 运行模式和地图选择的唯一默认入口；修改后重启导航。
-# online：无先验图，只用 LIO + 在线 ROGMap，不启动定位匹配/静态地图服务。
-# prior：有图，必须提供同一次建图导出的 PCD、占据 YAML/图像及地形 msgpack。
-map_source: online
+# 运行模式、定位点云和日志入口；修改后重启导航。
+# 当前仅启用 prior；累计地图和无图探索源码保留但不参与运行。
+# prior：定位 PCD 须与 map_server/config/params.yaml 选择的 msgpack 对应。
+map_source: prior
 
 # 性能日志目录，支持 ~；启动时自动创建。
 log_dir: ~/.local/state/mas_nav
 
 # 相对于本配置文件所在目录；也可以填写绝对路径，如 /data/navigation/maps/lab。
-# 默认 .. 指向 mas2027_nav_bringup share/源码包根目录，地图分别在 pcd/、map/。
+# 默认 .. 指向 mas2027_nav_bringup share/源码包根目录，定位点云在 pcd/。
 map_root: ..
 map_files:
   localization_pcd: pcd/lab_map_20260921_211523.pcd
-  occupancy_yaml: map/lab_map_20260921_211523.yaml
-  terrain_msgpack: map/lab_map_20260921_211523_terrain.msgpack

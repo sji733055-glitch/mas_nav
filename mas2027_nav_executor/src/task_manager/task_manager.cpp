@@ -1,271 +1,343 @@
 #include "mas2027_nav_executor/task_manager/task_manager.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <utility>
-
 #include "rclcpp/rclcpp.hpp"
+#include "tf2/utils.h"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 namespace mas2027_nav_executor {
 
-TaskManager::TaskManager(
-    minco_planner::MincoPlanner::Ptr planner, rclcpp::Logger logger, double odom_timeout_s)
-    : planner_(std::move(planner)), logger_(logger), odom_timeout_s_(odom_timeout_s) {}
-
-void TaskManager::submitGoal(const geometry_msgs::msg::PoseStamped& goal) {
-    std::lock_guard<std::mutex> lock(pending_mutex_);
-    pending_goal_ = goal; // Latest goal wins; old planning results cannot become active.
-    minimum_trajectory_stamp_ns_.store(planner_->nowTime().nanoseconds());
-    mission_active_.store(true);
-    allows_motion_.store(false);
+TaskManager::TaskManager(PathPlanner& planner, TaskManagerParams params, rclcpp::Logger logger)
+    : planner_(planner), params_(std::move(params)), logger_(std::move(logger)) {
+    recovery_.configure(params_.recovery);
 }
 
-void TaskManager::activateCurrentGoal() {
-    std::lock_guard<std::mutex> lock(pending_mutex_);
-    // A newer RViz goal may have arrived while a slow search was running.
-    if (!pending_goal_)
-        allows_motion_.store(true);
+std::string TaskManager::inputError(const NavigationSnapshot& input, double now_s) const {
+    if (!input.odometry)
+        return "odom_unavailable";
+    if (!input.prior_query)
+        return "global_map_unavailable";
+    if (!input.local_map)
+        return "local_map_unavailable";
+    if (input.frame != params_.frame || input.odometry->header.frame_id != input.frame)
+        return "odom_frame_mismatch";
+    if (input.odometry->child_frame_id != kCommandFrame)
+        return "odom_child_frame_mismatch";
+    if (!input.planning_to_prior || !input.prior_to_planning)
+        return "tf_unavailable";
+    if (!input.maps.planner.hard_cost || !input.maps.follower.soft_current_cost ||
+        !input.maps.follower.hard_route_cost)
+        return "map_alignment_unavailable";
+    const double map_age = std::abs(now_s - input.local_map->snapshotStampSeconds());
+    if (!std::isfinite(map_age) || map_age > params_.map_timeout_s)
+        return "local_map_stale";
+    const auto& stamp = input.odometry->header.stamp;
+    if (stamp.sec < 0 || stamp.nanosec >= 1000000000)
+        return "odom_stamp_invalid";
+    const double odom_age = std::abs(now_s - rclcpp::Time(stamp).seconds());
+    if (!std::isfinite(odom_age) || odom_age > params_.odom_timeout_s)
+        return "odom_stale";
+    const auto& twist = input.odometry->twist.twist;
+    const auto& p = input.odometry->pose.pose.position;
+    const auto& q = input.odometry->pose.pose.orientation;
+    const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(norm) ||
+        norm <= 1e-12 || !std::isfinite(twist.linear.x) || !std::isfinite(twist.linear.y) ||
+        !std::isfinite(twist.angular.z))
+        return "odom_invalid";
+    return {};
 }
 
-void TaskManager::handleFailure(const geometry_msgs::msg::PoseStamped& pose, double now_s) {
-    const Eigen::Vector3d position(pose.pose.position.x, pose.pose.position.y, 0.0);
-    if (planner_->getEsdfDistance(position) >= 0.25)
-        return;
-    const auto recovery = planner_->recoveryServer();
-    if (!recovery)
-        return;
-    Eigen::Vector2d velocity;
-    const auto decision = recovery->handleReplanFailure(
-        now_s, pose,
-        [this](const Eigen::Vector3d& point) { return planner_->getEsdfDistance(point); },
-        velocity);
-    if (decision == minco_planner::RecoverServer::RecoveryDecision::DO_ESCAPE) {
-        escape_velocity_ = velocity;
-        state_ = State::RECOVERING;
-        RCLCPP_WARN(logger_, "Robot is too close to an obstacle; attempting bounded escape");
-    }
+std::string TaskManager::goalInputError(
+    const NavigationSnapshot& input, const rclcpp::Time& now) const {
+    if (auto error = inputError(input, now.seconds()); !error.empty())
+        return error;
+    const auto& p = input.odometry->pose.pose.position;
+    unsigned x, y;
+    if (!input.local_map->worldToMap(p.x, p.y, x, y))
+        return "start_outside_local_map";
+    if (!input.local_map->isFree(x, y))
+        return "start_occupied_or_unknown";
+    if (!input.local_map->query({p.x, p.y, 0.0}).ok)
+        return "local_esdf_invalid";
+    return {};
 }
 
-void TaskManager::markGoalInvalid(const geometry_msgs::msg::PoseStamped& pose) {
-    const bool already_stopped = retryable_goal_blocked_;
-    retryable_goal_blocked_ = false;
-    RCLCPP_ERROR(logger_, "Goal is known to be inside an obstacle with no safe ejection; "
-                          "stopping once and waiting for a new goal");
-    allows_motion_.store(false);
-    mission_active_.store(false);
-    if (!already_stopped)
-        planner_->publishEmergencyStop(pose);
-    planner_->invalidateGlobalPath();
-    if (const auto recovery = planner_->recoveryServer())
-        recovery->clearMissionGoal();
-    state_ = State::GOAL_INVALID;
-}
-
-void TaskManager::holdRetryableBlockedGoal(
-    const geometry_msgs::msg::PoseStamped& pose, double now_s) {
-    allows_motion_.store(false);
-    if (!retryable_goal_blocked_) {
-        RCLCPP_WARN(logger_, "Goal blocked in the live map without accumulated confirmation; "
-                             "stopping once and retrying the same goal");
-        planner_->publishEmergencyStop(pose);
-        planner_->invalidateGlobalPath();
-    }
-    retryable_goal_blocked_ = true;
+bool TaskManager::acceptGoal(const geometry_msgs::msg::PoseStamped& goal,
+    const NavigationSnapshot& input, const rclcpp::Time& now) {
+    const auto reject = [&](const char* reason) {
+        RCLCPP_WARN(logger_, "Goal rejected: %s", reason);
+        return false;
+    };
+    if (auto error = goalInputError(input, now); !error.empty())
+        return reject(error.c_str());
+    const auto& target = goal.pose.position;
+    const auto& orientation = goal.pose.orientation;
+    const double norm = orientation.x * orientation.x + orientation.y * orientation.y +
+                        orientation.z * orientation.z + orientation.w * orientation.w;
+    if (goal.header.frame_id != input.global_frame || !std::isfinite(target.x) ||
+        !std::isfinite(target.y) || !std::isfinite(target.z) || !std::isfinite(norm) ||
+        norm <= 1e-12)
+        return reject("invalid_goal_pose_or_frame");
+    unsigned x, y;
+    if (!input.prior_query->worldToMap(target.x, target.y, x, y))
+        return reject("goal_outside_global_map");
+    if (!input.prior_query->isFree(x, y))
+        return reject("goal_occupied_or_unknown");
+    // 重复发布同一目标不打断正在计算的请求。实际目标变化必须换代。
+    if (hasActiveGoal() && map_source_id_ == input.map_source_id && goal_->pose == goal.pose)
+        return true;
+    map_source_id_ = input.map_source_id;
+    goal_ = goal;
+    recovery_.setMissionGoal(*goal_);
+    ++goal_id_;
+    invalidate();
     state_ = State::PLANNING;
-    last_plan_attempt_s_ = now_s;
+    last_plan_attempt_s_ = -1.0;
+    RCLCPP_INFO(logger_, "Queued goal %llu generation %llu (%.2f, %.2f)",
+        static_cast<unsigned long long>(goal_id_), static_cast<unsigned long long>(generation_),
+        target.x, target.y);
+    return true;
 }
 
-void TaskManager::tick() {
-    if (!planner_)
-        return;
-    std::optional<geometry_msgs::msg::PoseStamped> incoming;
-    {
-        std::lock_guard<std::mutex> lock(pending_mutex_);
-        incoming.swap(pending_goal_);
-    }
-    if (incoming) {
-        retryable_goal_blocked_ = false;
-        const bool same_goal =
-            goal_ && std::hypot(incoming->pose.position.x - goal_->pose.position.x,
-                         incoming->pose.position.y - goal_->pose.position.y) <= 0.15;
-        goal_ = std::move(incoming);
-        mission_active_.store(true);
-        last_global_replan_s_ = -1.0;
-        if (const auto recovery = planner_->recoveryServer()) {
-            recovery->setMissionGoal(*goal_);
-        }
-        if (same_goal && state_ == State::FOLLOWING) {
-            activateCurrentGoal();
-        } else {
-            planner_->invalidateGlobalPath();
-            state_ = State::PLANNING;
-            last_plan_attempt_s_ = -1.0;
-        }
-    }
+void TaskManager::invalidate() {
+    ++generation_;
+    planner_.cancel();
+    inflight_.reset();
+    tracking_plan_.reset();
+    execution_failures_ = 0;
+    blocked_ = false;
+}
 
-    // A terminally invalid goal is latched. Map updates and control ticks must
-    // not retry its SMAC search or publish another emergency-stop trajectory.
-    // The incoming-goal branch above is the only transition out of this state.
-    if (state_ == State::GOAL_INVALID) {
-        mission_active_.store(false);
-        allows_motion_.store(false);
-        return;
-    }
+TrajectoryPlan::ConstPtr TaskManager::activePlan() const {
+    return tracking_plan_ && tracking_plan_->goal_id == goal_id_ &&
+                   tracking_plan_->generation == generation_
+               ? tracking_plan_
+               : nullptr;
+}
 
-    geometry_msgs::msg::PoseStamped pose;
-    if (!planner_->getRobotPose(pose) ||
-        std::abs(planner_->nowSeconds() - rclcpp::Time(pose.header.stamp).seconds()) >
-            odom_timeout_s_) {
-        allows_motion_.store(false);
-        return;
-    }
-    if (!goal_) {
-        state_ = State::IDLE;
-        mission_active_.store(false);
-        allows_motion_.store(false);
-        return;
-    }
+bool TaskManager::trajectoryValid(double now_s) const {
+    const auto active = activePlan();
+    return active && active->usableAt(now_s, params_.trajectory_timeout_s);
+}
 
-    geometry_msgs::msg::PoseStamped terminal_goal = *goal_;
-    const bool using_shifted_goal =
-        planner_->lastGoalShifted() && planner_->copyLatestGlobalGoal(terminal_goal);
-    if (planner_->checkGoalReached(pose, terminal_goal) &&
-        planner_->getCurrentSpeed().head<2>().norm() < 0.3) {
-        goal_.reset();
-        if (const auto recovery = planner_->recoveryServer())
-            recovery->clearMissionGoal();
-        planner_->invalidateGlobalPath();
-        state_ = State::IDLE;
-        mission_active_.store(false);
-        allows_motion_.store(false);
-        if (using_shifted_goal) {
-            RCLCPP_WARN(logger_,
-                "Navigation goal reached at safe approach/ejection point "
-                "(%.2f, %.2f); "
-                "original goal was not traversable",
-                terminal_goal.pose.position.x, terminal_goal.pose.position.y);
-        } else {
-            RCLCPP_INFO(logger_, "Navigation goal reached");
-        }
-        return;
-    }
+bool TaskManager::acceptsPlan(const TrajectoryPlan::ConstPtr& plan) const {
+    return input_ready_ && hasActiveGoal() && plan && plan == tracking_plan_ &&
+           plan->map_source_id == map_source_id_ &&
+           (state_ == State::FOLLOWING || state_ == State::RECOVERING) && trajectoryValid(now_s_);
+}
 
-    const double now_s = planner_->nowSeconds();
-    if (state_ == State::RECOVERING) {
-        const auto recovery = planner_->recoveryServer();
-        const Eigen::Vector3d position(pose.pose.position.x, pose.pose.position.y, 0.0);
-        const bool escaped = planner_->getEsdfDistance(position) > 0.40;
-        if (!recovery || escaped || !recovery->inRecovery(now_s)) {
-            if (recovery)
-                recovery->finishRecovery(escaped, now_s);
-            planner_->clearRecoveryDebugVisualization();
-            allows_motion_.store(false);
-            planner_->invalidateGlobalPath();
-            state_ = State::PLANNING;
-            last_plan_attempt_s_ = -1.0;
-            return;
-        }
-        const auto escape_started_ns = planner_->nowTime().nanoseconds();
-        planner_->publishEscapeCommand(pose, escape_velocity_);
-        minimum_trajectory_stamp_ns_.store(escape_started_ns);
-        activateCurrentGoal();
-        return;
+bool TaskManager::dispatch(PlanningAction action, const NavigationSnapshot& input, double now_s) {
+    if (!goal_ || inflight_)
+        return false;
+    PlanningRequest request;
+    request.input = input;
+    if (action == PlanningAction::LOCAL_ONLY) {
+        if (trajectoryValid(now_s))
+            request.previous = activePlan();
+        else
+            action = PlanningAction::GLOBAL_AND_LOCAL;
     }
-    if (state_ == State::FOLLOWING) {
-        // A rolling map path ends at a temporary subgoal. Rebuild toward the
-        // original mission goal as the window advances; only the mission goal
-        // above can complete the task.
-        if (planner_->usesOnlineMapOnly() &&
-            (last_global_replan_s_ < 0.0 || now_s - last_global_replan_s_ >= 1.0 ||
-                planner_->checkGoalReached(pose))) {
-            last_global_replan_s_ = now_s;
-            if (!planner_->PlanGlobalPath(pose, *goal_)) {
-                if (planner_->lastGoalInvalid()) {
-                    // 目标已确认落在已知障碍内，且附近没有安全的接近/排出点。此时
-                    // 不能继续沿用旧轨迹“朝目标方向”开；宁愿原地急停并等待新目标。
-                    markGoalInvalid(pose);
-                    return;
-                }
-                if (planner_->lastGoalBlockedRetryable()) {
-                    holdRetryableBlockedGoal(pose, now_s);
-                    return;
-                }
-                // 在线模式下全局折线只负责给局部规划提供引导。刷新失败不代表当前
-                // 已提交的局部轨迹变坏：保留未过期的局部轨迹继续跟随，等下一个
-                // 刷新周期重试；只有局部轨迹过期时才急停。指令安全由执行前门负责。
-                if (!planner_->isTrajectoryTimeExpired(now_s)) {
-                    RCLCPP_WARN(logger_, "Global path refresh failed; keeping current "
-                                         "unexpired local trajectory");
-                    return;
-                }
-                last_plan_attempt_s_ = now_s;
-                allows_motion_.store(false);
-                planner_->publishEmergencyStop(pose);
-                planner_->invalidateGlobalPath();
-                state_ = State::PLANNING;
-                return;
-            }
-            retryable_goal_blocked_ = false;
-            last_local_replan_s_ = -1.0;
-        }
-        const bool expired = planner_->isTrajectoryTimeExpired(now_s);
-        const bool due = last_local_replan_s_ < 0.0 ||
-                         now_s - last_local_replan_s_ >= planner_->getForceReplanPeriod();
-        if (!expired && !due)
-            return;
+    request.goal = *goal_;
+    request.goal_id = goal_id_;
+    request.generation = generation_;
+    request.request_id = ++request_id_;
+    request.action = action;
+    request.escape_velocity = escape_velocity_;
+    if (!planner_.submit(std::move(request)))
+        return false;
+    inflight_ = request_id_;
+    if (action == PlanningAction::GLOBAL_AND_LOCAL || action == PlanningAction::LOCAL_ONLY)
         last_local_replan_s_ = now_s;
-        const auto plan_started_ns = planner_->nowTime().nanoseconds();
-        if (planner_->ReplanLocal(pose)) {
-            if (const auto recovery = planner_->recoveryServer())
-                recovery->onReplanSuccess();
-            minimum_trajectory_stamp_ns_.store(plan_started_ns);
-            activateCurrentGoal();
-            return;
-        }
-        if (!expired)
-            return; // The previous safe trajectory is still executable.
-        allows_motion_.store(false);
-        state_ = State::PLANNING;
-        planner_->invalidateGlobalPath();
-        handleFailure(pose, now_s);
+    if (state_ == State::PLANNING)
+        last_plan_attempt_s_ = now_s;
+    return true;
+}
+
+void TaskManager::reportExecution(const TrajectoryPlan::ConstPtr& plan, ExecutorStatus status) {
+    if (!plan || plan != tracking_plan_ || state_ != State::FOLLOWING)
+        return;
+    if (status == ExecutorStatus::PUBLISHED) {
+        recovery_.onReplanSuccess();
+        execution_failures_ = 0;
+        blocked_ = false;
+    } else if (status == ExecutorStatus::DYNAMIC_BLOCKED ||
+               status == ExecutorStatus::SOLVER_FAILED ||
+               status == ExecutorStatus::REFERENCE_FAILED) {
+        blocked_ = status == ExecutorStatus::DYNAMIC_BLOCKED;
+        ++execution_failures_;
+    } else {
+        execution_failures_ = 0;
+    }
+}
+
+void TaskManager::handleFailure(const NavigationSnapshot& input, double now_s) {
+    const auto query = input.maps.follower.soft_current_cost;
+    if (!query || !input.odometry)
+        return;
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header = input.odometry->header;
+    pose.pose = input.odometry->pose.pose;
+    const auto distance = [query](const Eigen::Vector3d& p) {
+        const auto result = query->query(p);
+        return result.ok && std::isfinite(result.distance) ? result.distance : 0.0;
+    };
+    if (distance({pose.pose.position.x, pose.pose.position.y, 0.0}) >= 0.25)
+        return;
+    const auto decision = recovery_.handleReplanFailure(now_s, pose, distance, escape_velocity_);
+    if (decision == minco_planner::RecoverServer::RecoveryDecision::ENTER_EMER_STOP) {
+        recovery_.finishRecovery(false, now_s);
+        return;
+    }
+    if (decision == minco_planner::RecoverServer::RecoveryDecision::DO_ESCAPE) {
+        invalidate();
+        state_ = State::RECOVERING;
+        dispatch(PlanningAction::ESCAPE, input, now_s);
+        RCLCPP_WARN(logger_, "Robot too close to obstacle; attempting bounded escape");
+    }
+}
+
+void TaskManager::consume(PlanningResult result, const NavigationSnapshot& input, double now_s) {
+    if (!inflight_ || result.request_id != *inflight_ || result.goal_id != goal_id_ ||
+        result.generation != generation_)
+        return;
+    inflight_.reset();
+    if (!input_ready_ || result.map_source_id != input.map_source_id)
+        return;
+    if (!std::isfinite(result.input_stamp_s) || !std::isfinite(result.map_stamp_s) ||
+        std::abs(now_s - result.input_stamp_s) > params_.odom_timeout_s ||
+        std::abs(now_s - result.map_stamp_s) > params_.map_timeout_s) {
+        RCLCPP_WARN(logger_, "Discarding stale planning result for goal %llu request %llu",
+            static_cast<unsigned long long>(result.goal_id),
+            static_cast<unsigned long long>(result.request_id));
         if (state_ == State::RECOVERING)
             return;
+        if (!(state_ == State::FOLLOWING && trajectoryValid(now_s))) {
+            invalidate();
+            state_ = State::PLANNING;
+            last_plan_attempt_s_ = now_s;
+        }
+        return;
     }
-
-    if (state_ != State::PLANNING)
+    if (result.code == PlanningResult::Code::SUCCESS && result.plan &&
+        result.plan->map_source_id == input.map_source_id && result.plan->goal_id == goal_id_ &&
+        result.plan->generation == generation_ && result.plan->request_id == result.request_id &&
+        result.plan->usableAt(now_s, params_.trajectory_timeout_s) &&
+        result.plan->trajectory->header.frame_id == input.frame &&
+        (result.action == PlanningAction::ESCAPE ||
+            (result.plan->global_path && result.plan->global_path->size() >= 2 &&
+                result.plan->terminal_goal.header.frame_id == input.global_frame))) {
+        tracking_plan_ = std::move(result.plan);
+        if (result.action != PlanningAction::ESCAPE) {
+            state_ = State::FOLLOWING;
+            last_local_replan_s_ = now_s;
+        }
         return;
-    if (last_plan_attempt_s_ >= 0.0 && now_s - last_plan_attempt_s_ < 0.5)
+    }
+    if (result.code == PlanningResult::Code::GOAL_INVALID) {
+        invalidate();
+        state_ = State::GOAL_INVALID;
+        recovery_.clearMissionGoal();
+        RCLCPP_ERROR(
+            logger_, "Goal confirmed occupied without safe ejection; waiting for a new goal");
         return;
+    }
+    if (result.code == PlanningResult::Code::GOAL_BLOCKED_RETRYABLE) {
+        state_ = State::PLANNING;
+        invalidate();
+        last_plan_attempt_s_ = now_s;
+        return;
+    }
+    if (state_ == State::RECOVERING && result.action == PlanningAction::ESCAPE)
+        return; // 重试或退出恢复统一由 tick() 的恢复窗口判断，避免留下 active 的恢复状态。
+    if (state_ == State::FOLLOWING && trajectoryValid(now_s))
+        return;
+    RCLCPP_WARN(logger_, "Planning failed for goal %llu request %llu: %s",
+        static_cast<unsigned long long>(result.goal_id),
+        static_cast<unsigned long long>(result.request_id),
+        result.failure_reason.empty() ? "incomplete or expired trajectory result"
+                                      : result.failure_reason.c_str());
+    invalidate();
+    state_ = State::PLANNING;
     last_plan_attempt_s_ = now_s;
-    if ((planner_->usesOnlineMapOnly() || !planner_->hasGlobalPath()) &&
-        !planner_->PlanGlobalPath(pose, *goal_)) {
-        if (planner_->lastGoalInvalid()) {
-            markGoalInvalid(pose);
-            return;
+    handleFailure(input, now_s);
+}
+
+void TaskManager::tick(const NavigationSnapshot& input, std::optional<PlanningResult> result,
+    const rclcpp::Time& now) {
+    now_s_ = now.seconds();
+    const auto error = inputError(input, now_s_);
+    const bool ready = error.empty();
+    // 输入断流和地图换源都撤销当前版本，恢复时从新快照重新规划。
+    if (map_source_id_ != input.map_source_id || (input_ready_ && !ready)) {
+        map_source_id_ = input.map_source_id;
+        invalidate();
+        if (hasActiveGoal()) {
+            recovery_.setMissionGoal(*goal_);
+            state_ = State::PLANNING;
+            last_plan_attempt_s_ = last_local_replan_s_ = -1.0;
+            RCLCPP_WARN(
+                logger_, "Trajectory revoked: %s", ready ? "map_source_changed" : error.c_str());
         }
-        if (planner_->lastGoalBlockedRetryable()) {
-            holdRetryableBlockedGoal(pose, now_s);
-            return;
-        }
-        retryable_goal_blocked_ = false;
-        RCLCPP_WARN(logger_, "Global path search failed; retrying");
-        handleFailure(pose, now_s);
+    }
+    input_ready_ = ready;
+    if (result)
+        consume(std::move(*result), input, now_s_);
+    if (!hasActiveGoal() || !input_ready_)
+        return;
+    const auto& pose = input.odometry->pose.pose;
+    const auto plan = activePlan();
+    const auto& target = plan && plan->goal_shifted ? plan->terminal_goal : *goal_;
+    geometry_msgs::msg::PoseStamped terminal;
+    tf2::doTransform(target, terminal, input.planningTransform());
+    const double goal_distance = std::hypot(
+        pose.position.x - terminal.pose.position.x, pose.position.y - terminal.pose.position.y);
+    const auto& velocity = input.odometry->twist.twist.linear;
+    if (goal_distance <= params_.goal_tolerance && std::hypot(velocity.x, velocity.y) < 0.3) {
+        goal_.reset();
+        invalidate();
+        state_ = State::IDLE;
+        recovery_.clearMissionGoal();
+        RCLCPP_INFO(logger_, "Navigation goal reached");
         return;
     }
-    retryable_goal_blocked_ = false;
-    last_global_replan_s_ = now_s;
-    const auto plan_started_ns = planner_->nowTime().nanoseconds();
-    if (!planner_->ReplanLocal(pose)) {
-        RCLCPP_WARN(logger_, "MINCO path generation failed; retrying");
-        handleFailure(pose, now_s);
-        return;
+    if (state_ == State::RECOVERING) {
+        const auto query = input.maps.follower.soft_current_cost;
+        const auto distance =
+            query ? query->query({pose.position.x, pose.position.y, 0.0}) : nav_grid::QueryResult{};
+        const bool escaped = distance.ok && distance.distance > 0.40;
+        if (escaped || !recovery_.inRecovery(now_s_)) {
+            recovery_.finishRecovery(escaped, now_s_);
+            invalidate();
+            state_ = State::PLANNING;
+            last_plan_attempt_s_ = -1.0;
+        } else {
+            if (!trajectoryValid(now_s_))
+                dispatch(PlanningAction::ESCAPE, input, now_s_);
+            return;
+        }
     }
-    if (const auto recovery = planner_->recoveryServer())
-        recovery->onReplanSuccess();
-    state_ = State::FOLLOWING;
-    last_local_replan_s_ = now_s;
-    minimum_trajectory_stamp_ns_.store(plan_started_ns);
-    activateCurrentGoal();
+    if (state_ == State::FOLLOWING &&
+        execution_failures_ >= static_cast<unsigned>(params_.recovery.fail_threshold)) {
+        const bool obstacle = blocked_;
+        invalidate();
+        state_ = State::PLANNING;
+        last_plan_attempt_s_ = -1.0;
+        if (obstacle)
+            handleFailure(input, now_s_);
+        RCLCPP_WARN(logger_, "Repeated tracking failures. Revoking trajectory and replanning.");
+    }
+    if (inflight_)
+        return;
+    if (state_ == State::FOLLOWING) {
+        if (!trajectoryValid(now_s_) || last_local_replan_s_ < 0.0 ||
+            now_s_ - last_local_replan_s_ >= params_.replan_period_s)
+            dispatch(PlanningAction::LOCAL_ONLY, input, now_s_);
+    } else if (state_ == State::PLANNING &&
+               (last_plan_attempt_s_ < 0.0 || now_s_ - last_plan_attempt_s_ >= 0.5)) {
+        dispatch(PlanningAction::GLOBAL_AND_LOCAL, input, now_s_);
+    }
 }
 
 } // namespace mas2027_nav_executor

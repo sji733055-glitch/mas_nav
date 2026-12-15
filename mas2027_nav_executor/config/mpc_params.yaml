@@ -4,15 +4,19 @@
       dt: 0.05
       lookahead_time: 2.0
       control_delay_compensation: 0.05
+      # 距离场软代价；单位为米，目标间距不替代硬净空或最终安全检查。
+      obstacle_cost:
+        enable: true
+        weight: 40.0
+        clearance: 0.55
+        iterations: 3
+        trust_radius: 0.25
       # 首次 MPC 预测与 MINCO 切线偏差较大时，按速度夹角放慢第二次参考推进。
-      # 本轮仅验证角度分支；窄道分支保持关闭。QP 约束及净空门不变。
       secondary_reference:
         enable: true
         angle_enable: true
-        narrow_enable: false
         angle_threshold_deg: 20.0
         min_time_scale: 0.35
-        narrow_time_scale: 0.70
       # 线速度死区：低于该值时 path_executor 只发角速度、把线速度清零
       # （path_executor.cpp 中 hypot(vx,vy) < deadzone_speed 则不写线速度）。
       # 0.1 m/s 会让低速段「给一点速度就被清掉」，表现为起步顿挫、贴障时挪不动；

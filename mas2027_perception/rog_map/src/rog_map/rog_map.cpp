@@ -26,11 +26,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <limits>
 #include <thread>
-#include <fstream>
-#include <cstdlib>
-#include <cstdio>
 
 #include <rog_map/map_registry.hpp>
 #include <rog_map/body_return_filter.hpp>
@@ -52,10 +48,31 @@ InterpolationMode parseInterpolationMode(const std::string& mode) {
     return InterpolationMode::BILINEAR;
 }
 
+ProjectionLayerConfig projectionConfig(const Config& cfg) {
+    ProjectionLayerConfig layer_cfg;
+    layer_cfg.unknown_as_occupied = cfg.unknown_as_occupied;
+    layer_cfg.min_observed_voxels = cfg.min_observed_voxels;
+    layer_cfg.surface_height_delta_max = cfg.surface_height_delta_max;
+    layer_cfg.wall_height_delta_min = cfg.wall_height_delta_min;
+    layer_cfg.wall_occupancy_ratio_min = cfg.wall_occupancy_ratio_min;
+    layer_cfg.tunnel_height_delta_min = cfg.tunnel_height_delta_min;
+    layer_cfg.tunnel_height_delta_max = cfg.tunnel_height_delta_max;
+    layer_cfg.tunnel_occupancy_ratio_max = cfg.tunnel_occupancy_ratio_max;
+    layer_cfg.passable_cost = static_cast<uint8_t>(std::clamp(cfg.passable_cost, 0, 252));
+    layer_cfg.passable_as_free = cfg.passable_as_free;
+    layer_cfg.hysteresis_en = cfg.layer_hysteresis_en;
+    layer_cfg.hysteresis_count = cfg.layer_hysteresis_count;
+    layer_cfg.obstacle_hold_time = cfg.layer_obstacle_hold_time;
+    layer_cfg.mask_filter_en = cfg.layer_mask_filter_en;
+    layer_cfg.fill_occ_min = cfg.layer_fill_occ_min;
+    layer_cfg.denoise_occ_max = cfg.layer_denoise_occ_max;
+
+    return layer_cfg;
+}
+
 } // namespace
 
 void ROGMap::init() {
-    local_surface_ = LocalSurfaceGrid{};
     initProbMap();
 
     layer_ = std::make_shared<ProjectionLayer>();
@@ -97,8 +114,6 @@ void ROGMap::init() {
                  << endl;
             exit(-1);
         }
-        Pose cur_pose;
-        cur_pose.first = Vec3f(0, 0, 0);
         updateOccPointCloud(*pcd_map);
         if (cfg_.esdf_en) {
             esdf_map_->updateESDF3D(robot_state_.p);
@@ -109,158 +124,6 @@ void ROGMap::init() {
              << RESET << endl;
         map_empty_ = false;
     }
-}
-
-bool ROGMap::findNearestCellThat(const bool& is, const GridType& target_type,
-    const Vec3f& start_pos, Vec3f& nearest_pt, const double& max_dis) const {
-    Vec3i start_id;
-    posToGlobalIndex(start_pos, start_id);
-    nearest_pt.setConstant(NAN);
-
-    for (const auto& nei_id : cfg_.spherical_neighbor) {
-        const Vec3i q_id = start_id + nei_id;
-        Vec3f q_pos;
-        globalIndexToPos(q_id, q_pos);
-        if ((q_pos - start_pos).norm() > max_dis) {
-            return false;
-        }
-
-        if ((getGridType(q_pos) == target_type) == is) {
-            nearest_pt = q_pos;
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool ROGMap::findNearestInfCellThat(const bool& is, const GridType& target_type,
-    const Vec3f& start_pos, Vec3f& nearest_pt, const double& max_dis) const {
-    Vec3i start_id;
-    posToGlobalIndex(start_pos, start_id);
-    nearest_pt.setConstant(NAN);
-
-    for (const auto& nei_id : cfg_.spherical_neighbor) {
-        const Vec3i q_id = start_id + nei_id;
-        Vec3f q_pos;
-        globalIndexToPos(q_id, q_pos);
-        if ((q_pos - start_pos).norm() > max_dis) {
-            return false;
-        }
-
-        if ((getInfGridType(q_pos) == target_type) == is) {
-            nearest_pt = q_pos;
-            return true;
-        }
-    }
-    fmt::print(fg(fmt::color::yellow),
-        " -- [ROGMap] findNearestInfCellThat failed to find all {} neighbors at start_pos: {}, target_type: "
-        "{}, is: {}\n",
-        cfg_.spherical_neighbor.size(), start_pos.transpose(), target_type, is);
-    return false;
-}
-
-bool ROGMap::isLineFree(const rog_map::Vec3f& start_pt, const rog_map::Vec3f& end_pt,
-    const bool& use_inf_map, const bool& use_unk_as_occ) const {
-    if (start_pt.array().isNaN().any() || end_pt.array().isNaN().any()) {
-        cout << YELLOW << " -- [ROGMap] Call isLineFree with NaN in start or end pt, return false."
-             << RESET << endl;
-        return false;
-    }
-    raycaster::RayCaster raycaster;
-    if (use_inf_map) {
-        raycaster.setResolution(cfg_.inflation_resolution);
-    } else {
-        raycaster.setResolution(cfg_.resolution);
-    }
-    Vec3f ray_pt;
-    raycaster.setInput(start_pt, end_pt);
-    while (raycaster.step(ray_pt)) {
-        if (!use_unk_as_occ) {
-            // allow both unk and free
-            if (use_inf_map) {
-                if (isOccupiedInflate(ray_pt)) {
-                    return false;
-                }
-            } else {
-                if (isOccupied(ray_pt)) {
-                    return false;
-                }
-            }
-        } else {
-            // only allow known free
-            if (use_inf_map) {
-                if ((isUnknownInflate(ray_pt) || isOccupiedInflate(ray_pt)))
-                    return false;
-            } else {
-                if (!isKnownFree(ray_pt)) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-bool ROGMap::isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, const double& max_dis,
-    const vec_Vec3i& neighbor_list) const {
-    raycaster::RayCaster raycaster;
-    raycaster.setResolution(cfg_.resolution);
-    Vec3f ray_pt;
-    raycaster.setInput(start_pt, end_pt);
-    while (raycaster.step(ray_pt)) {
-        if (max_dis > 0 && (ray_pt - start_pt).norm() > max_dis) {
-            return false;
-        }
-
-        if (neighbor_list.empty()) {
-            if (isOccupied(ray_pt)) {
-                return false;
-            }
-        } else {
-            Vec3i ray_pt_id_g;
-            posToGlobalIndex(ray_pt, ray_pt_id_g);
-            for (const auto& nei : neighbor_list) {
-                Vec3i shift_tmp = ray_pt_id_g + nei;
-                if (isOccupied(shift_tmp)) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-bool ROGMap::isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, Vec3f& free_local_goal,
-    const double& max_dis, const vec_Vec3i& neighbor_list) const {
-    raycaster::RayCaster raycaster;
-    raycaster.setResolution(cfg_.resolution);
-    Vec3f ray_pt;
-    raycaster.setInput(start_pt, end_pt);
-    free_local_goal = start_pt;
-    while (raycaster.step(ray_pt)) {
-        free_local_goal = ray_pt;
-        if (max_dis > 0 && (ray_pt - start_pt).norm() > max_dis) {
-            return false;
-        }
-
-        if (neighbor_list.empty()) {
-            if (isOccupied(ray_pt)) {
-                return false;
-            }
-        } else {
-            Vec3i ray_pt_id_g;
-            posToGlobalIndex(ray_pt, ray_pt_id_g);
-            for (const auto& nei : neighbor_list) {
-                Vec3i shift_tmp = ray_pt_id_g + nei;
-                if (isOccupied(shift_tmp)) {
-                    return false;
-                }
-            }
-        }
-    }
-    free_local_goal = end_pt;
-    return true;
 }
 
 void ROGMap::updateMap(const PointCloud& cloud, const Pose& pose) {
@@ -284,6 +147,7 @@ void ROGMap::updateMap(const PointCloud& cloud, const Pose& pose) {
 }
 
 void ROGMap::updateMapInternal(const PointCloud& cloud, const Pose& pose) {
+    // 1. 计算地图窗口中心；传感器位姿仍用于射线起点和自车过滤。
     const Pose& sensor_pose = pose;
     Vec3f map_center_pos = sensor_pose.first;
     if (cfg_.map_center_offset_enable) {
@@ -310,6 +174,7 @@ void ROGMap::updateMapInternal(const PointCloud& cloud, const Pose& pose) {
     const double update_robot_state_ms = elapsedMs(total_start);
     const double now = getSystemWalltimeNow();
     setUpdateTime(now);
+    // 2. 过滤自车回波，更新三维概率占据。
     if (cfg_.body_exclusion_radius > 0.0) {
         const BodyReturnFilter body_filter(sensor_pose, cfg_.body_exclusion_radius);
         PointCloud environment_cloud;
@@ -323,30 +188,6 @@ void ROGMap::updateMapInternal(const PointCloud& cloud, const Pose& pose) {
     } else {
         updateProbMap(cloud, sensor_pose, map_center_pos);
     }
-    // Retain local raw heights before querying the quantized occupancy columns.
-    // Only actual returns within the configured scan band can supply support.
-    local_surface_.begin(sensor_pose.first.x(), sensor_pose.first.y(), now);
-    const BodyReturnFilter surface_body_filter(sensor_pose, cfg_.body_exclusion_radius);
-    const double surface_z_min = cfg_.scan_z_relative_to_robot
-                                     ? sensor_pose.first.z() + cfg_.scan_z_min_abs
-                                     : cfg_.scan_z_min_abs;
-    const double surface_z_max = cfg_.scan_z_relative_to_robot
-                                     ? sensor_pose.first.z() + cfg_.scan_z_max_abs
-                                     : cfg_.scan_z_max_abs;
-    for (const auto& point : cloud) {
-        if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z) ||
-            std::abs(point.x - sensor_pose.first.x()) > 2.49 ||
-            std::abs(point.y - sensor_pose.first.y()) > 2.49 ||
-            surface_body_filter.contains(point.x, point.y) || point.z < surface_z_min ||
-            point.z > surface_z_max)
-            continue;
-        Vec3i id;
-        posToGlobalIndex(Vec3f(point.x, point.y, point.z), id);
-        if (!insideLocalMap(id))
-            continue;
-        if (local_surface_.add(point.x, point.y, point.z))
-            markDirtyColumn(id);
-    }
     runtime_stats_.stamp = update_stamp;
     runtime_stats_.update_seq = static_cast<double>(this_update_sequence);
     runtime_stats_.update_robot_state_time = update_robot_state_ms;
@@ -359,6 +200,7 @@ void ROGMap::updateMapInternal(const PointCloud& cloud, const Pose& pose) {
         performance_monitor_->fillInputStats(runtime_stats_);
     }
 
+    // 3. 按观测时间衰减旧占据。
     bool decay_changed = false;
     if (cfg_.decay_en) {
         const auto decay_start = std::chrono::steady_clock::now();
@@ -369,9 +211,11 @@ void ROGMap::updateMapInternal(const PointCloud& cloud, const Pose& pose) {
         esdf_map_->updateESDF3D(robot_state_.p);
     }
 
+    // 4. 更新二维柱投影，以及按配置启用的距离场。
     const auto layers_start = std::chrono::steady_clock::now();
     refreshLayers();
     runtime_stats_.refresh_layers_time = elapsedMs(layers_start);
+    // 5. 发布本次完整更新的只读快照。
     const auto query_start = std::chrono::steady_clock::now();
     refreshQuery();
     runtime_stats_.query_refresh_time = elapsedMs(query_start);
@@ -400,28 +244,7 @@ void ROGMap::refreshLayers() {
         return;
     }
 
-    ProjectionLayerConfig layer_cfg;
-    layer_cfg.terrain = cfg_.terrain;
-    layer_cfg.unknown_as_occupied = cfg_.unknown_as_occupied;
-    layer_cfg.min_observed_voxels = cfg_.min_observed_voxels;
-    layer_cfg.surface_height_delta_max = cfg_.surface_height_delta_max;
-    layer_cfg.max_step_height = cfg_.max_step_height;
-    layer_cfg.ground_filter_en = cfg_.ground_filter_en;
-    layer_cfg.ground_filter_max_span = cfg_.ground_filter_max_span;
-    layer_cfg.ground_filter_plane_tolerance = cfg_.ground_filter_plane_tolerance;
-    layer_cfg.wall_height_delta_min = cfg_.wall_height_delta_min;
-    layer_cfg.wall_occupancy_ratio_min = cfg_.wall_occupancy_ratio_min;
-    layer_cfg.tunnel_height_delta_min = cfg_.tunnel_height_delta_min;
-    layer_cfg.tunnel_height_delta_max = cfg_.tunnel_height_delta_max;
-    layer_cfg.tunnel_occupancy_ratio_max = cfg_.tunnel_occupancy_ratio_max;
-    layer_cfg.passable_cost = static_cast<uint8_t>(std::clamp(cfg_.passable_cost, 0, 252));
-    layer_cfg.passable_as_free = cfg_.passable_as_free;
-    layer_cfg.hysteresis_en = cfg_.layer_hysteresis_en;
-    layer_cfg.hysteresis_count = cfg_.layer_hysteresis_count;
-    layer_cfg.obstacle_hold_time = cfg_.layer_obstacle_hold_time;
-    layer_cfg.mask_filter_en = cfg_.layer_mask_filter_en;
-    layer_cfg.fill_occ_min = cfg_.layer_fill_occ_min;
-    layer_cfg.denoise_occ_max = cfg_.layer_denoise_occ_max;
+    const auto layer_cfg = projectionConfig(cfg_);
 
     const int width = mapWidth();
     const int height = mapHeight();
@@ -529,91 +352,9 @@ void ROGMap::refreshLayers() {
         }
     }
 
-    auto scanner = [this, min_id, z_min, z_max, z_range_valid, &z_positions, &z_hash_deltas,
-                       &layer_cfg](int mx, int my) {
-        ColumnStats stats;
-        if (!z_range_valid) {
-            return stats;
-        }
-        const int gx = min_id.x() + mx;
-        const int gy = min_id.y() + my;
-        const Vec3i column_start(gx, gy, z_min);
-        if (!insideLocalMap(column_start)) {
-            return stats;
-        }
-        const int column_hash = getHashIndexFromGlobalIndex(column_start);
-        int free_since_occupied = 0;
-        bool seen_occupied = false;
-        for (int gz = z_min; gz <= z_max; ++gz) {
-            const int z_offset = gz - z_min;
-            const int hash_id = column_hash + z_hash_deltas[z_offset];
-            GridType gt = GridType::OUT_OF_MAP;
-            if (hash_id >= 0 && hash_id < static_cast<int>(occupancy_buffer_.size())) {
-                const double occupancy = occupancy_buffer_[hash_id];
-                if (isKnownFree(occupancy)) {
-                    gt = GridType::KNOWN_FREE;
-                } else if (isOccupied(occupancy)) {
-                    gt = GridType::OCCUPIED;
-                } else {
-                    gt = GridType::UNKNOWN;
-                }
-            }
-            if (gt == GridType::OCCUPIED || gt == GridType::KNOWN_FREE) {
-                ++stats.observed_count;
-                stats.last_update_time =
-                    std::max(stats.last_update_time, last_update_time_[hash_id]);
-            }
-            if (gt == GridType::OCCUPIED) {
-                if (seen_occupied)
-                    stats.free_between_occupied_count += free_since_occupied;
-                seen_occupied = true;
-                free_since_occupied = 0;
-                ++stats.occupied_count;
-                stats.occupied_z_index_min = std::min(stats.occupied_z_index_min, gz);
-                stats.occupied_z_index_max = std::max(stats.occupied_z_index_max, gz);
-                const double z_position = z_positions[z_offset];
-                stats.occupied_z_min_abs = std::min(stats.occupied_z_min_abs, z_position);
-                stats.occupied_z_max_abs = std::max(stats.occupied_z_max_abs, z_position);
-                stats.last_hit_time = std::max(stats.last_hit_time, last_hit_time_[hash_id]);
-            } else if (seen_occupied && gt == GridType::KNOWN_FREE) {
-                ++free_since_occupied;
-            }
-        }
-        if (stats.observed_count > 0) {
-            Vec3f position;
-            globalIndexToPos(column_start, position);
-            const auto applySurface = [&](const LocalSurfaceGrid::Surface& surface) {
-                stats.surface_valid = surface.valid;
-                stats.surface_conflict = surface.conflict;
-                stats.surface_z = surface.height;
-                stats.surface_low = surface.low;
-                stats.surface_high = surface.high;
-            };
-            auto surface = local_surface_.surface(
-                position.x(), position.y(), getResolution(), current_update_time_, false);
-            applySurface(surface);
-            if ((!surface.valid || (stats.occupied_count > 0 &&
-                                       !preciseSurfaceExplainsColumn(stats, getResolution(),
-                                           layer_cfg.surface_height_delta_max))) &&
-                getResolution() <= .05 + 1e-6) {
-                const auto enclosing = local_surface_.surface(position.x(), position.y(),
-                    2 * getResolution(), current_update_time_, false, true);
-                auto candidate = stats;
-                candidate.surface_valid = enclosing.valid;
-                candidate.surface_conflict = enclosing.conflict;
-                candidate.surface_z = enclosing.height;
-                candidate.surface_low = enclosing.low;
-                candidate.surface_high = enclosing.high;
-                if (enclosing.valid && (stats.occupied_count == 0 ||
-                                           preciseSurfaceExplainsColumn(candidate, getResolution(),
-                                               layer_cfg.surface_height_delta_max)))
-                    surface = enclosing;
-                else
-                    surface.conflict = surface.conflict || enclosing.conflict;
-                applySurface(surface);
-            }
-        }
-        return stats;
+    auto scanner = [this, min_id, z_min, z_max, &z_positions, &z_hash_deltas](int mx, int my) {
+        return scanColumn(Vec3i(min_id.x() + mx, min_id.y() + my, z_min), z_max,
+            z_positions, z_hash_deltas);
     };
 
     ProjectionUpdateStats projection_stats;
@@ -715,6 +456,51 @@ void ROGMap::refreshLayers() {
             runtime_stats_.layer_mask_free_count += 1.0;
         }
     }
+    updateProjectionStats();
+    refreshField(layer_updated, mask_changed);
+}
+
+ColumnStats ROGMap::scanColumn(const Vec3i& start, int z_max,
+    const std::vector<double>& z_positions, const std::vector<int>& z_hash_deltas) const {
+    ColumnStats stats;
+    const int z_min = start.z();
+    if (z_min > z_max || !insideLocalMap(start)) {
+        return stats;
+    }
+    const int column_hash = getHashIndexFromGlobalIndex(start);
+    for (int gz = z_min; gz <= z_max; ++gz) {
+        const int z_offset = gz - z_min;
+        const int hash_id = column_hash + z_hash_deltas[z_offset];
+        GridType gt = GridType::OUT_OF_MAP;
+        if (hash_id >= 0 && hash_id < static_cast<int>(occupancy_buffer_.size())) {
+            const double occupancy = occupancy_buffer_[hash_id];
+            if (isKnownFree(occupancy)) {
+                gt = GridType::KNOWN_FREE;
+            } else if (isOccupied(occupancy)) {
+                gt = GridType::OCCUPIED;
+            } else {
+                gt = GridType::UNKNOWN;
+            }
+        }
+        if (gt == GridType::OCCUPIED || gt == GridType::KNOWN_FREE) {
+            ++stats.observed_count;
+            stats.last_update_time =
+                std::max(stats.last_update_time, last_update_time_[hash_id]);
+        }
+        if (gt == GridType::OCCUPIED) {
+            ++stats.occupied_count;
+            stats.occupied_z_index_min = std::min(stats.occupied_z_index_min, gz);
+            stats.occupied_z_index_max = std::max(stats.occupied_z_index_max, gz);
+            const double z_position = z_positions[z_offset];
+            stats.occupied_z_min_abs = std::min(stats.occupied_z_min_abs, z_position);
+            stats.occupied_z_max_abs = std::max(stats.occupied_z_max_abs, z_position);
+            stats.last_hit_time = std::max(stats.last_hit_time, last_hit_time_[hash_id]);
+        }
+    }
+    return stats;
+}
+
+void ROGMap::updateProjectionStats() {
     const auto count_start = std::chrono::steady_clock::now();
     runtime_stats_.occupied_count = 0.0;
     runtime_stats_.unknown_count = 0.0;
@@ -800,7 +586,9 @@ void ROGMap::refreshLayers() {
                   << ", mask1_count=" << runtime_stats_.layer_mask_free_count << std::endl;
         last_projection_log = projection_log_now;
     }
+}
 
+void ROGMap::refreshField(bool layer_updated, bool mask_changed) {
     const bool field_geometry_changed =
         !field_ || !field_->matchesGeometry(
                        layer_->width(), layer_->height(), layer_->resolution(), layer_->origin());
@@ -899,27 +687,11 @@ void ROGMap::refreshQuery() {
     snapshot->types.resize(layer_->cells().size(), 0U);
     snapshot->raw_types.resize(layer_->cells().size(), 0U);
     snapshot->height_deltas.resize(layer_->cells().size(), 0.0f);
-    snapshot->ground_heights.resize(layer_->cells().size());
-    snapshot->ground_precise.resize(layer_->cells().size(), 0U);
-    snapshot->height_discontinuities.resize(layer_->cells().size(), 0U);
-    snapshot->max_step_height = cfg_.max_step_height;
     snapshot->confidence.resize(layer_->cells().size(), 0.0f);
     for (size_t i = 0; i < layer_->cells().size(); ++i) {
         snapshot->types[i] = static_cast<uint8_t>(layer_->cells()[i].type);
         snapshot->raw_types[i] = static_cast<uint8_t>(layer_->cells()[i].raw_type);
         snapshot->height_deltas[i] = layer_->cells()[i].height_delta;
-        snapshot->ground_heights[i] = layer_->cells()[i].ground_reference_z;
-        const auto& cell = layer_->cells()[i];
-        snapshot->ground_precise[i] =
-            std::isfinite(cell.precise_ground_z) &&
-                    cell.precise_surface_high - cell.precise_surface_low <= cfg_.max_step_height
-                ? 1U
-                : 0U;
-        // 1 = measured adjacent jump, 2 = inferred across a bridged FREE gap.
-        snapshot->height_discontinuities[i] =
-            !layer_->cells()[i].height_discontinuity
-                ? 0U
-                : (layer_->cells()[i].height_discontinuity_measured ? 1U : 2U);
         snapshot->confidence[i] = layer_->cells()[i].confidence;
     }
     const auto terrain_start = std::chrono::steady_clock::now();
@@ -937,9 +709,9 @@ void ROGMap::refreshQuery() {
     for (const uint8_t label : terrain.labels) {
         if (label == 0U) {
             runtime_stats_.terrain_label_flat_count += 1.0;
-        } else if (label == 5U) {
+        } else if (label == 2U) {
             runtime_stats_.terrain_label_slope_count += 1.0;
-        } else if (label == 6U) {
+        } else if (label == 3U) {
             runtime_stats_.terrain_label_tunnel_count += 1.0;
         } else if (label == 7U) {
             runtime_stats_.terrain_label_undulating_count += 1.0;
@@ -970,30 +742,6 @@ void ROGMap::refreshQuery() {
             snapshot->field_min_distance = field_->minDistance();
             snapshot->field_clamp_distance = field_->clampDistanceEnabled();
             snapshot->interpolation = field_->interpolationMode();
-        }
-    }
-    // Explicit one-shot field diagnostic. Disabled unless an output path and a
-    // sibling .request file are supplied by a diagnostic run; never a control input.
-    if (const char* output = std::getenv("MAS_NAV_SURFACE_DIAGNOSTIC")) {
-        const std::string request = std::string(output) + ".request";
-        if (std::ifstream(request).good()) {
-            std::ofstream csv(output);
-            csv << "x,y,type,raw_type,value,ground,precise,span,zmin,zmax,edge,measured,label\n";
-            for (int y = 0; y < snapshot->height; ++y)
-                for (int x = 0; x < snapshot->width; ++x) {
-                    const size_t i = static_cast<size_t>(y) * snapshot->width + x;
-                    const auto& cell = layer_->cells()[i];
-                    csv << snapshot->origin_x + (x + .5) * snapshot->resolution << ','
-                        << snapshot->origin_y + (y + .5) * snapshot->resolution << ','
-                        << int(cell.type) << ',' << int(cell.raw_type) << ',' << int(cell.value)
-                        << ',' << cell.ground_reference_z << ',' << cell.precise_ground_z << ','
-                        << cell.height_delta << ',' << cell.occupied_z_min_abs << ','
-                        << cell.occupied_z_max_abs << ',' << cell.height_discontinuity << ','
-                        << cell.height_discontinuity_measured << ','
-                        << int(snapshot->terrain_labels[i]) << '\n';
-                }
-            if (csv.good())
-                std::remove(request.c_str());
         }
     }
     query_->update(snapshot, field_);

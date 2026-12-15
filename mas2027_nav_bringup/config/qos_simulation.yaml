@@ -1,0 +1,29 @@
+# Recorder only. Gazebo offers reliable odometry and a 1 kHz clock.
+# Queue several periods of local maps while writing the bag. The executor
+# continues to subscribe with depth 1, so it always gets the newest map.
+/clock:
+  history: keep_last
+  depth: 2000
+  reliability: reliable
+  durability: volatile
+/Odometry: &odometry
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: volatile
+/sim/chassis_odometry: *odometry
+/tf_static:
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: transient_local
+/global_map:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/local_map:
+  history: keep_last
+  depth: 40
+  reliability: reliable
+  durability: transient_local

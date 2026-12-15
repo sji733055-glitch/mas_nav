@@ -2,6 +2,7 @@
 #define MINCO_PLANNER__MINCO_OPTIMIZER_HPP_
 
 #include <Eigen/Core>
+#include "mas2027_nav_executor/config.hpp"
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -18,7 +19,6 @@
 #include "utils/optimization/optimization_utils.h"
 
 #include "minco_core/map_query_interface.hpp"
-#include "mas2027_nav_executor/path_planner/trajectory/runup_cost.hpp"
 
 namespace minco_planner {
 
@@ -30,35 +30,8 @@ using namespace color_text;
 
 class MincoOptimizer {
 public:
-    // === Internal Types ===
-    // --- Optimizer Configuration ---
-    struct Config {
-        mas2027_nav_executor::RunupConfig runup;
-        double safe_dist{0.3};
-        double max_vel{5.0};
-        double max_acc{5.0};
-        double turn_angle_deadzone{0.174};
-        double turn_angle_saturation{1.57};
-        double min_turn_vel{1.0};
-        double decay_power{2.0};
-
-        double rho{0.01};
-        double smooth_eps{0.01};
-
-        VecDf magnitudeBounds, penaltyWeights;
-        int integral_res{16};
-        double opt_accuracy{1e-4};
-
-        bool print_optimizer_log{true};
-
-        // Two-stage optimizer: PRE shapes the trajectory, FINELY refines it with
-        // direction-aware ESDF gradients. The cold/hot-start boundary state is
-        // unchanged; stage 2 reuses stage 1 as its initial guess.
-        bool two_stage_enable{false};
-        double stage1_time_balance_weight{10.0};
-        double stage1_time_balance_ratio{0.10};
-        bool stage2_directional_gradient_enable{true};
-    } cfg_;
+    using Config = OptimizerConfig;
+    Config cfg_;
 
     // === Constructor & Lifecycle ===
     MincoOptimizer(const Config& cfg) : cfg_(cfg) {
@@ -87,20 +60,11 @@ public:
 
     void setInitPsAndTs(const vec_Vec3f& init_ps, const VecDf& init_ts);
 
-    void setMap(const std::shared_ptr<rog_map::MapQueryInterface>& map) {
+    void setMap(const nav_grid::QueryPtr& map) {
         opt_vars_.map = map;
     }
-    void setPositionConstraint(std::function<rog_map::QueryResult(const Eigen::Vector3d&)> query) {
+    void setPositionConstraint(std::function<nav_grid::QueryResult(const Eigen::Vector3d&)> query) {
         opt_vars_.position_constraint = std::move(query);
-    }
-
-    void setTerrainSampler(mas2027_nav_executor::TerrainSampler sampler) {
-        opt_vars_.terrain_samplers.clear();
-        if (sampler)
-            opt_vars_.terrain_samplers.push_back(std::move(sampler));
-    }
-    void setTerrainSamplers(std::vector<mas2027_nav_executor::TerrainSampler> samplers) {
-        opt_vars_.terrain_samplers = std::move(samplers);
     }
 
     int lastIterationCount() const {
@@ -137,16 +101,7 @@ public:
 private:
     // === Internal Types ===
     // --- Optimization Runtime Variables ---
-    struct RunupBasis {
-        int piece;
-        double alpha, fraction;
-        Vec6f p, v, a;
-        Vec3f vel, acc, jer;
-    };
-
     struct OptVars {
-        mas2027_nav_executor::RunupConfig runup;
-        std::vector<mas2027_nav_executor::TerrainSampler> terrain_samplers;
         int piece_num;
         int dim_t;
         int dim_p;
@@ -157,8 +112,8 @@ private:
         bool default_init{true};
 
         // Environment map pointer.
-        std::shared_ptr<rog_map::MapQueryInterface> map;
-        std::function<rog_map::QueryResult(const Eigen::Vector3d&)> position_constraint;
+        nav_grid::QueryPtr map;
+        std::function<nav_grid::QueryResult(const Eigen::Vector3d&)> position_constraint;
 
         OptimizationStage stage{OptimizationStage::SINGLE_STAGE};
         bool fine_directional_gradient{false};
@@ -186,10 +141,6 @@ private:
         // trajectory so failed evaluations cannot overwrite warm-start state.
         VecDf evaluation_times;
         Mat3Df evaluation_points;
-        std::vector<RunupBasis> runup_basis;
-        std::vector<mas2027_nav_executor::RunupSample> runup_samples;
-        std::vector<mas2027_nav_executor::RunupGradient> runup_gradient;
-        mas2027_nav_executor::RunupCostWorkspace runup_workspace;
 
         // Gradient cache.
         Mat3Df gradByPoints;
@@ -217,8 +168,8 @@ private:
 
     // --- Constraint and Barrier Functions ---
     static void constraintsFunctional(const VecDf& T, const MatD3f& coeffs,
-        const Mat3Df& waypoint_attractor, const std::shared_ptr<rog_map::MapQueryInterface>& map,
-        const std::function<rog_map::QueryResult(const Eigen::Vector3d&)>& position_constraint,
+        const Mat3Df& waypoint_attractor, const nav_grid::QueryPtr& map,
+        const std::function<nav_grid::QueryResult(const Eigen::Vector3d&)>& position_constraint,
         const double& smooth_eps, const int& integral_res, const VecDf& magnitudeBounds,
         const VecDf& local_magnitudes, const VecDf& penaltyWeights, bool fine_directional_gradient,
         double& cost, VecDf& partialGradByTimes, MatD3f& partialGradByCoeffs, VecDf& penalty_log,

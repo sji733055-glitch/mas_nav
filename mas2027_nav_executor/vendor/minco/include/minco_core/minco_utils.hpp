@@ -56,17 +56,15 @@ void VelPropogation(const std::vector<double> & seg_len, double amax, std::vecto
 // === Trajectory Command Publishing ===
 // --- Optimized Trajectory Publishing ---
 
-void publishOptimizedTrajectory(const traj_opt::Trajectory & opt_traj,
+interfaces::msg::MpcPositionCommand buildOptimizedTrajectory(const traj_opt::Trajectory & opt_traj,
   const traj_opt::Trajectory & yaw_traj,
-  const rclcpp::Publisher<interfaces::msg::MpcPositionCommand>::SharedPtr & pub,
   uint32_t & trajectory_id_counter,
   const std_msgs::msg::Header & header,
   int steps,
   double t_step);
 
 // --- Backup Trajectory Publishing ---
-void publishBackupTrajectory(const traj_opt::Trajectory & backup_traj,
-  const rclcpp::Publisher<interfaces::msg::MpcPositionCommand>::SharedPtr & pub,
+interfaces::msg::MpcPositionCommand buildBackupTrajectory(const traj_opt::Trajectory & backup_traj,
   uint32_t & trajectory_id_counter,
   const std_msgs::msg::Header & header,
   int steps,
@@ -74,12 +72,11 @@ void publishBackupTrajectory(const traj_opt::Trajectory & backup_traj,
   double fallback_yaw);
 
 // --- Escape Command Publishing ---
-void publishEscapeCommand(const geometry_msgs::msg::PoseStamped & current_pose,
+interfaces::msg::MpcPositionCommand buildEscapeCommand(const geometry_msgs::msg::PoseStamped & current_pose,
   const Eigen::Vector2d & escape_vel,
   double current_yaw,
-  const rclcpp::Publisher<interfaces::msg::MpcPositionCommand>::SharedPtr & pub,
   uint32_t & trajectory_id_counter,
-  const std_msgs::msg::Header & header);
+  const std_msgs::msg::Header & header, double sample_dt_s);
 
 void compensateLeverArm(double v_lidar_x,
   double v_lidar_y,

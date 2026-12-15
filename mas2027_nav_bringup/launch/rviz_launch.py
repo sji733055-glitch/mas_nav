@@ -53,6 +53,7 @@ def generate_launch_description():
         package="rviz2",
         executable="rviz2",
         namespace=namespace,
+        parameters=[{"use_sim_time": LaunchConfiguration("use_sim_time")}],
         arguments=["-d", rviz_config_file, "-f", LaunchConfiguration("fixed_frame")],
         output="screen",
         remappings=[
@@ -73,10 +74,23 @@ def generate_launch_description():
 
     # Declare the launch options
     ld.add_action(DeclareLaunchArgument("fixed_frame", default_value="map"))
+    ld.add_action(DeclareLaunchArgument("use_sim_time", default_value="false"))
+    ld.add_action(DeclareLaunchArgument("global_input", default_value="/global_map"))
+    ld.add_action(DeclareLaunchArgument("local_input", default_value="/local_map"))
     ld.add_action(declare_namespace_cmd)
     ld.add_action(declare_rviz_config_file_cmd)
 
     # Add any conditioned actions
+    ld.add_action(Node(
+        package="map_server",
+        executable="grid_map_view",
+        output="screen",
+        parameters=[{
+            "use_sim_time": LaunchConfiguration("use_sim_time"),
+            "global_map.map_pub_topic": LaunchConfiguration("global_input"),
+            "local_map.map_pub_topic": LaunchConfiguration("local_input"),
+        }],
+    ))
     ld.add_action(start_rviz_cmd)
 
     # Add other nodes and processes we need

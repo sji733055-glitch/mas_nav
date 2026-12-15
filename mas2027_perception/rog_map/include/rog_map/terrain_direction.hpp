@@ -44,7 +44,7 @@ inline TerrainDirectionSample sampleTerrainDirection(int width, int height, doub
             if (cx < 0 || cy < 0 || cx >= width || cy >= height)
                 continue;
             const size_t k = static_cast<size_t>(cy) * width + cx;
-            if (labels[k] != 5U || !std::isfinite(ux[k]) || !std::isfinite(uy[k]))
+            if (labels[k] != 2U || !std::isfinite(ux[k]) || !std::isfinite(uy[k]))
                 continue;
             Eigen::Vector2d axis(ux[k], uy[k]);
             if (axis.norm() < 0.5)

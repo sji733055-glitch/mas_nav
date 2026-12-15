@@ -37,7 +37,6 @@ find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
-find_package(visualization_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 
 set(library_name ${PROJECT_NAME})
@@ -75,7 +74,6 @@ ament_target_dependencies(${library_name}
         sensor_msgs
         geometry_msgs
         nav_msgs
-        visualization_msgs
         pcl_conversions
 )
 
@@ -131,7 +129,6 @@ ament_export_dependencies(
         sensor_msgs
         geometry_msgs
         nav_msgs
-        visualization_msgs
         pcl_conversions
 )
 
@@ -147,8 +144,7 @@ if(BUILD_TESTING)
         ament_add_gtest(test_terrain_config test/test_terrain_config.cpp)
         target_link_libraries(test_terrain_config ${library_name} yaml-cpp)
         target_compile_definitions(test_terrain_config PRIVATE
-                TERRAIN_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../../mas2027_nav_executor/config/terrain_recognition.yaml"
-                PERCEPTION_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../../mas2027_nav_executor/config/perception.yaml")
+                MAP_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../map_server/config/params.yaml")
         add_executable(benchmark_terrain_geometry test/benchmark_terrain_geometry.cpp)
         target_link_libraries(benchmark_terrain_geometry ${library_name})
 endif()

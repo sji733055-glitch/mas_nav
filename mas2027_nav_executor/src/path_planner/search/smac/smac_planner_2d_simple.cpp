@@ -56,7 +56,7 @@ void SmacPlanner2DSimple::setMinimumClearance(double clearance) {
     invalidateESDFCache();
 }
 
-void SmacPlanner2DSimple::setMap(const std::shared_ptr<rog_map::MapQueryInterface>& map) {
+void SmacPlanner2DSimple::setMap(const nav_grid::QueryPtr& map) {
     map_ = map;
     if (!map_) {
         return;
@@ -73,7 +73,7 @@ void SmacPlanner2DSimple::setMap(const std::shared_ptr<rog_map::MapQueryInterfac
     // closed_。
 }
 
-void SmacPlanner2DSimple::setESDFQuery(const std::shared_ptr<rog_map::MapQueryInterface>& query) {
+void SmacPlanner2DSimple::setESDFQuery(const nav_grid::QueryPtr& query) {
     if (esdf_query_ == query) {
         return;
     }
@@ -194,7 +194,7 @@ float SmacPlanner2DSimple::evaluateInflationCost(unsigned char cell_cost) {
 }
 
 bool SmacPlanner2DSimple::createPath(const unsigned int& start_x, const unsigned int& start_y,
-    const unsigned int& goal_x, const unsigned int& goal_y, CoordinateVector& path,
+    const unsigned int& goal_x, const unsigned int& goal_y, GridPath& path,
     std::function<bool()> cancel_checker) {
     path.clear();
 
@@ -234,16 +234,10 @@ bool SmacPlanner2DSimple::createPath(const unsigned int& start_x, const unsigned
     const uint64_t goal_index = static_cast<uint64_t>(goal_y) * static_cast<uint64_t>(size_x_) +
                                 static_cast<uint64_t>(goal_x);
 
-    const size_t map_size = static_cast<size_t>(size_x_) * static_cast<size_t>(size_y_);
-    std::vector<unsigned char> map_charmap;
-    if (!map_->copyValues(map_charmap) || map_charmap.size() != map_size) {
-        logFailure("failed to copy map values or copied map size mismatched", start_x, start_y,
-            goal_x, goal_y);
-        return false;
-    }
-    const auto* charmap = map_charmap.data();
+    // map_ pins the immutable global GridMap throughout this search.
+    const auto* charmap = map_->values();
     if (!charmap) {
-        logFailure("copied map data is null", start_x, start_y, goal_x, goal_y);
+        logFailure("map data is null", start_x, start_y, goal_x, goal_y);
         return false;
     }
 
@@ -259,6 +253,40 @@ bool SmacPlanner2DSimple::createPath(const unsigned int& start_x, const unsigned
         const auto x = static_cast<unsigned int>(index % size_x_);
         const auto y = static_cast<unsigned int>(index / size_x_);
         return getESDFDistance(x, y) >= minimum_clearance_;
+    };
+
+    auto can_step = [&](unsigned x, unsigned y, unsigned nx, unsigned ny) {
+        if (!is_traversable(static_cast<size_t>(ny) * size_x_ + nx) ||
+            (edge_filter_ && !edge_filter_(x, y, nx, ny)))
+            return false;
+        return x == nx || y == ny ||
+               (is_traversable(static_cast<size_t>(y) * size_x_ + nx) &&
+                   is_traversable(static_cast<size_t>(ny) * size_x_ + x));
+    };
+
+    // 容差只允许提前结束搜索。到真实目标的直线仍需满足同样的障碍和净空约束。
+    auto can_connect = [&](unsigned x, unsigned y) {
+        const int dx = std::abs(static_cast<int>(goal_x) - static_cast<int>(x));
+        const int dy = std::abs(static_cast<int>(goal_y) - static_cast<int>(y));
+        const int sx = x < goal_x ? 1 : -1, sy = y < goal_y ? 1 : -1;
+        int error = dx - dy;
+        while (x != goal_x || y != goal_y) {
+            const int twice = 2 * error;
+            unsigned nx = x, ny = y;
+            if (twice > -dy) {
+                error -= dy;
+                nx += sx;
+            }
+            if (twice < dx) {
+                error += dx;
+                ny += sy;
+            }
+            if (!can_step(x, y, nx, ny))
+                return false;
+            x = nx;
+            y = ny;
+        }
+        return true;
     };
 
     if (!is_traversable(goal_index)) {
@@ -333,7 +361,7 @@ bool SmacPlanner2DSimple::createPath(const unsigned int& start_x, const unsigned
 
         const float dx = static_cast<float>((cx_u > goal_x) ? (cx_u - goal_x) : (goal_x - cx_u));
         const float dy = static_cast<float>((cy_u > goal_y) ? (cy_u - goal_y) : (goal_y - cy_u));
-        if (dx * dx + dy * dy <= tol_sq) {
+        if (dx * dx + dy * dy <= tol_sq && can_connect(cx_u, cy_u)) {
             goal_reached = true;
             goal_reached_index = current_index;
             break;
@@ -366,21 +394,9 @@ bool SmacPlanner2DSimple::createPath(const unsigned int& start_x, const unsigned
                 continue;
             }
 
-            if (!is_traversable(neighbor_index)) {
+            if (!can_step(cx_u, cy_u, nx, ny))
                 continue;
-            }
-            if (edge_filter_ && !edge_filter_(cx_u, cy_u, nx, ny)) {
-                continue;
-            }
-
-            const bool diagonal = (k >= 4);
-            if (diagonal) {
-                const uint64_t side_x = cy * static_cast<uint64_t>(size_x_) + nx;
-                const uint64_t side_y = static_cast<uint64_t>(ny) * size_x_ + cx;
-                if (!is_traversable(side_x) || !is_traversable(side_y)) {
-                    continue;
-                }
-            }
+            const bool diagonal = k >= 4;
             const float step_cost = diagonal ? step_diagonal : step_cardinal;
 
             const unsigned char cell_cost = charmap[neighbor_i];
@@ -409,12 +425,14 @@ bool SmacPlanner2DSimple::createPath(const unsigned int& start_x, const unsigned
         return false;
     }
 
-    // Backtrace (goal -> start). Caller expects reversed ordering.
+    // Retain the validated final segment instead of replacing a cell on the route.
+    if (goal_reached_index != goal_index)
+        path.push_back({goal_x, goal_y});
     uint64_t index = goal_reached ? goal_reached_index : goal_index;
     for (;;) {
         const uint64_t y = index / static_cast<uint64_t>(size_x_);
         const uint64_t x = index - y * static_cast<uint64_t>(size_x_);
-        path.emplace_back(static_cast<float>(x), static_cast<float>(y));
+        path.push_back({static_cast<unsigned>(x), static_cast<unsigned>(y)});
 
         if (index == start_index) {
             break;
@@ -429,19 +447,9 @@ bool SmacPlanner2DSimple::createPath(const unsigned int& start_x, const unsigned
         index = static_cast<uint64_t>(p);
     }
 
-    if (path.size() < 2u) {
-        if (goal_reached) {
-            // Start is already inside tolerance. Callers require >= 2 poses; emit
-            // goal then start so the reversed path is start -> goal.
-            path.clear();
-            path.emplace_back(static_cast<float>(goal_x), static_cast<float>(goal_y));
-            path.emplace_back(static_cast<float>(start_x), static_cast<float>(start_y));
-            return true;
-        }
-        logFailure("path has fewer than 2 poses", start_x, start_y, goal_x, goal_y, iterations);
-        return false;
-    }
-
+    if (path.size() == 1)
+        path.push_back({start_x, start_y});
+    std::reverse(path.begin(), path.end());
     return true;
 }
 

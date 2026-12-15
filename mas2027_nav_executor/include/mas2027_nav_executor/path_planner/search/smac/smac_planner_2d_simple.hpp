@@ -34,7 +34,8 @@
 #include "mas2027_nav_executor/path_planner/search/smac/types.hpp"
 
 #include "rclcpp/rclcpp.hpp"
-#include "rog_map/map_query_interface.hpp"
+#include "mas2027_nav_executor/environment/map_query.hpp"
+#include "mas2027_nav_executor/path_planner/search/grid_path.hpp"
 
 namespace mas2027_nav_executor {
 namespace smac {
@@ -45,16 +46,6 @@ namespace smac {
  */
 class SmacPlanner2DSimple {
 public:
-    struct Coordinates {
-        Coordinates() = default;
-        Coordinates(float x_in, float y_in) : x(x_in), y(y_in) {}
-
-        float x{0.0f};
-        float y{0.0f};
-    };
-
-    using CoordinateVector = std::vector<Coordinates>;
-
     struct NodeMin {
         uint64_t index{0u};
         float f_score{0.0f};
@@ -86,8 +77,8 @@ public:
         return minimum_clearance_;
     }
 
-    void setMap(const std::shared_ptr<rog_map::MapQueryInterface>& map);
-    void setESDFQuery(const std::shared_ptr<rog_map::MapQueryInterface>& query);
+    void setMap(const nav_grid::QueryPtr& map);
+    void setESDFQuery(const nav_grid::QueryPtr& query);
     using EdgeFilter = std::function<bool(unsigned int, unsigned int, unsigned int, unsigned int)>;
     void setEdgeFilter(EdgeFilter filter) {
         edge_filter_ = std::move(filter);
@@ -104,7 +95,7 @@ public:
    * @return true if path found
    */
     bool createPath(const unsigned int& start_x, const unsigned int& start_y,
-        const unsigned int& goal_x, const unsigned int& goal_y, CoordinateVector& path,
+        const unsigned int& goal_x, const unsigned int& goal_y, GridPath& path,
         std::function<bool()> cancel_checker = nullptr);
 
     /**
@@ -138,8 +129,8 @@ private:
     float tolerance_;
 
     // Costmap
-    std::shared_ptr<rog_map::MapQueryInterface> map_;
-    std::shared_ptr<rog_map::MapQueryInterface> esdf_query_;
+    nav_grid::QueryPtr map_;
+    nav_grid::QueryPtr esdf_query_;
     EdgeFilter edge_filter_;
     unsigned int size_x_;
     unsigned int size_y_;

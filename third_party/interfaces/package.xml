@@ -3,7 +3,7 @@
 <package format="3">
   <name>interfaces</name>
   <version>0.0.0</version>
-  <description>MINCO /opt_path trajectory messages (MpcPositionCommand, PositionCommand).</description>
+  <description>Navigation trajectory, chassis command and versioned map snapshot messages.</description>
   <maintainer email="mitsuha.2213@gmail.com">@Polyacetone</maintainer>
   <license>MIT</license>
 
@@ -15,6 +15,8 @@
 
   <depend>geometry_msgs</depend>
   <depend>std_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>sensor_msgs</depend>
 
   <export>
     <build_type>ament_cmake</build_type>

@@ -31,7 +31,6 @@
 #include "nav_msgs/msg/path.hpp"
 #include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "rclcpp/rclcpp.hpp"
-#include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "tf2/LinearMath/Matrix3x3.h"
 #include "tf2/LinearMath/Quaternion.h"
 #include "tf2/exceptions.h"
@@ -54,9 +53,7 @@
 
 // Minco core headers
 #include "mas2027_nav_executor/path_planner/search/astar.hpp"
-#include "mas2027_nav_executor/path_planner/search/global_path_searcher.hpp"
 #include "mas2027_nav_executor/path_planner/trajectory/local_path_processor.hpp"
-#include "minco_core/components/planner_mode_context.hpp"
 #include "mas2027_nav_executor/task_manager/recovery/recovery_behaivor.hpp"
 #include "mas2027_nav_executor/path_planner/trajectory/trajectory_safety_checker.hpp"
 #include "mas2027_nav_executor/path_planner/trajectory/corridor_generator.hpp"

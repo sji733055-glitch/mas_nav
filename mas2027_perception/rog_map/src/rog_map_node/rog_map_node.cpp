@@ -7,15 +7,15 @@
 // 上游库源码由 CMakeLists 中 src/rog_map/*.cpp 与 src/rog_map_ros/*.cpp 的 glob
 // 收集，本目录不在其中，因此这个文件不会混进上游代码，方便后续同步上游。
 //
-// 这个可执行文件不参与在线导航链路：ROGMap 由 nav_executor 进程内持有。
-// 不要与导航同时启动，否则两份滑动地图会使用不同原点。
+// 在线导航由 map_server 包的 map_server_node 独占持有 ROGMap。
+// 不要与 map_server_node 同时启动。
 // 它只用于单独调试建图，参数需自备（节点名与参数前缀均为 rog_map）。
 //
 // 输入：
 //   /Odometry         nav_msgs/Odometry     small_point_lio，父坐标系 odom
 //   /cloud_registered_full sensor_msgs/PointCloud2  small_point_lio 稠密去畸变点云，odom 坐标系
 //
-// 输出：/rog_map/* 下的可视化点云、OccupancyGrid 与 MarkerArray，详见 README。
+// 本独立宿主只运行建图与性能统计；导航地图由 map_server 宿主读取快照后发布。
 
 #include <memory>
 

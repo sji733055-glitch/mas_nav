@@ -4,6 +4,8 @@ project(interfaces)
 set(MSG_DEPENDENCIES
   geometry_msgs
   std_msgs
+  nav_msgs
+  sensor_msgs
 )
 
 find_package(ament_cmake_auto REQUIRED)

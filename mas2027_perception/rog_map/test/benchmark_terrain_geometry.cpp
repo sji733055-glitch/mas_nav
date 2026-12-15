@@ -46,10 +46,7 @@ int main() {
                     stats.occupied_count = 2;
                     stats.occupied_z_index_max += 7;
                     stats.occupied_z_max_abs += .35;
-                    stats.free_between_occupied_count = 6;
                 }
-                stats.surface_valid = true;
-                stats.surface_z = stats.surface_low = stats.surface_high = z;
                 return stats;
             });
         std::vector<double> times;

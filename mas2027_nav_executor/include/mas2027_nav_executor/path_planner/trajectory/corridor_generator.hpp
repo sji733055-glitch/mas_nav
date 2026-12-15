@@ -21,14 +21,14 @@ public:
 
     SimpleCorridorGenerator() = default;
 
-    void setMap(const std::shared_ptr<rog_map::MapQueryInterface>& map);
+    void setMap(const nav_grid::QueryPtr& map);
 
     void setSafetyMargins(double robot_radius, double extra_margin);
 
     PolyhedronH generateSafeBox(const Eigen::Vector3d& center, double max_radius = 2.0) const;
 
 private:
-    std::shared_ptr<rog_map::MapQueryInterface> map_;
+    nav_grid::QueryPtr map_;
 
     double robot_radius_{0.4};
     double extra_margin_{0.15};

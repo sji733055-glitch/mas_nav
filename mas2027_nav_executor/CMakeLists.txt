@@ -14,22 +14,30 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(ament_cmake REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 find_package(Eigen3 REQUIRED)
-find_package(example_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(interfaces REQUIRED)
-find_package(rog_map REQUIRED)
+find_package(map_server REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(OpenMP REQUIRED)
+find_package(Threads REQUIRED)
 find_package(rclcpp REQUIRED)
-find_package(rclcpp_lifecycle REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(visualization_msgs REQUIRED)
+
+add_library(${PROJECT_NAME}_tracking_monitor STATIC
+  src/path_executor/monitoring/tracking_monitor.cpp)
+target_include_directories(${PROJECT_NAME}_tracking_monitor PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include")
+ament_target_dependencies(${PROJECT_NAME}_tracking_monitor
+  geometry_msgs interfaces map_server nav_msgs rclcpp sensor_msgs tf2)
+target_link_libraries(${PROJECT_NAME}_tracking_monitor Eigen3::Eigen)
 
 set(mpc_source_dir "${CMAKE_CURRENT_SOURCE_DIR}/vendor/mpc")
 file(GLOB qpoases_sources "${mpc_source_dir}/qpOASES/src/*.cpp")
@@ -61,12 +69,6 @@ add_library(${PROJECT_NAME}_planner STATIC
   src/path_planner/trajectory/minco_optimizer.cpp
   src/path_planner/trajectory/minco_planner.cpp
   src/path_planner/trajectory/trajectory_safety_checker.cpp
-  src/common/environment/online_global_map.cpp
-  src/common/environment/history_frontier.cpp
-  src/common/environment/fused_map_query.cpp
-  src/common/environment/terrain_grid.cpp
-  src/common/environment/terrain_map_query.cpp
-  "${minco_source_dir}/src/components/planner_mode_context.cpp"
   src/task_manager/recovery/recovery_behaivor.cpp
   "${minco_source_dir}/src/minco_utils.cpp"
   "${minco_source_dir}/src/visualizer.cpp"
@@ -77,143 +79,52 @@ target_include_directories(${PROJECT_NAME}_planner PUBLIC
 target_compile_definitions(${PROJECT_NAME}_planner PUBLIC
   ROOT_DIR="${minco_source_dir}/" ORIGIN_AT_CORNER USE_ROS2)
 ament_target_dependencies(${PROJECT_NAME}_planner
-  builtin_interfaces geometry_msgs interfaces nav_msgs rcl_interfaces rclcpp rclcpp_lifecycle
-  rog_map sensor_msgs tf2_geometry_msgs tf2_ros visualization_msgs)
+  builtin_interfaces geometry_msgs interfaces map_server nav_msgs rcl_interfaces rclcpp
+  sensor_msgs tf2_geometry_msgs tf2_ros visualization_msgs)
 target_link_libraries(${PROJECT_NAME}_planner
-  OpenMP::OpenMP_CXX yaml-cpp::yaml-cpp ${OpenCV_LIBS} dw)
+  ${PROJECT_NAME}_tracking_monitor OpenMP::OpenMP_CXX yaml-cpp::yaml-cpp ${OpenCV_LIBS} dw)
 
-add_executable(${PROJECT_NAME}_node src/nav_executor_node.cpp
-  src/path_planner/path_planner.cpp src/path_executor/path_executor.cpp
+add_library(${PROJECT_NAME}_core STATIC
+  src/environment/map_manager.cpp
+  src/environment/grid_map_query.cpp
+  src/environment/navigation_map_views.cpp
+  src/path_planner/path_planner.cpp
+  src/path_executor/path_executor.cpp
+  src/path_executor/reference_generator.cpp
   src/path_executor/monitoring/command_safety.cpp
-  src/task_manager/task_manager.cpp
-  src/common/environment/region_control.cpp)
-target_include_directories(${PROJECT_NAME}_node PRIVATE
+  src/task_manager/task_manager.cpp)
+target_include_directories(${PROJECT_NAME}_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   "${minco_source_dir}/include")
-ament_target_dependencies(${PROJECT_NAME}_node
-  example_interfaces
-  geometry_msgs
-  interfaces
-  rog_map
-  nav_msgs
-  sensor_msgs
-  rclcpp
-  rclcpp_lifecycle
-  tf2
-  tf2_geometry_msgs
-  tf2_ros
-  visualization_msgs
-)
-target_link_libraries(${PROJECT_NAME}_node ${PROJECT_NAME}_mpc ${PROJECT_NAME}_planner ${OpenCV_LIBS})
+ament_target_dependencies(${PROJECT_NAME}_core
+  map_server geometry_msgs interfaces nav_msgs rcl_interfaces rclcpp
+  tf2 tf2_geometry_msgs tf2_ros visualization_msgs)
+target_link_libraries(${PROJECT_NAME}_core
+  ${PROJECT_NAME}_mpc ${PROJECT_NAME}_planner Threads::Threads ${OpenCV_LIBS})
+
+add_executable(${PROJECT_NAME}_node src/main.cpp src/nav_executor_node.cpp)
+ament_target_dependencies(${PROJECT_NAME}_node std_srvs)
+target_link_libraries(${PROJECT_NAME}_node ${PROJECT_NAME}_core)
 
 install(TARGETS ${PROJECT_NAME}_node DESTINATION lib/${PROJECT_NAME})
-# 2026-09-18：包内 launch/nav_executor.launch.py 已删除（只起本节点、不拉 map_server，
-# 是个会静默跑在"没有地形图"状态的重复入口；生产唯一入口是
-# mas2027_nav_bringup/launch/nav_executor_launch.py）。故这里不再安装 launch 目录。
+# 导航入口统一由 mas2027_nav_bringup 提供。
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  find_package(ament_cmake_pytest REQUIRED)
-  ament_add_pytest_test(test_visualization_publication test/test_visualization_publication.py
-    TIMEOUT 60
-    ENV "NAV_EXECUTOR_BINARY=$<TARGET_FILE:${PROJECT_NAME}_node>"
-        "NAV_EXECUTOR_CONFIG_DIR=${CMAKE_CURRENT_SOURCE_DIR}/config")
-  ament_add_gtest(test_polyline_point_index test/test_polyline_point_index.cpp)
-  target_include_directories(test_polyline_point_index PRIVATE include)
-  target_link_libraries(test_polyline_point_index Eigen3::Eigen)
-  ament_add_gtest(test_mpc_condensing test/test_mpc_condensing.cpp)
-  target_link_libraries(test_mpc_condensing ${PROJECT_NAME}_mpc Eigen3::Eigen)
-  add_executable(benchmark_trajectory_processing test/benchmark_trajectory_processing.cpp
-    src/path_executor/path_executor.cpp src/path_executor/monitoring/command_safety.cpp)
-  ament_target_dependencies(benchmark_trajectory_processing
-    geometry_msgs interfaces nav_msgs rclcpp rog_map tf2 tf2_geometry_msgs tf2_ros)
-  target_link_libraries(benchmark_trajectory_processing ${PROJECT_NAME}_mpc ${PROJECT_NAME}_planner Eigen3::Eigen)
-  add_executable(benchmark_optimization test/benchmark_optimization.cpp)
-  ament_target_dependencies(benchmark_optimization rclcpp rog_map nav_msgs)
-  target_link_libraries(benchmark_optimization ${PROJECT_NAME}_mpc ${PROJECT_NAME}_planner Eigen3::Eigen)
-  ament_add_gtest(test_online_global_map test/test_online_global_map.cpp)
-  target_include_directories(test_online_global_map PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-  ament_target_dependencies(test_online_global_map rclcpp rog_map nav_msgs)
-  target_link_libraries(test_online_global_map ${PROJECT_NAME}_planner Eigen3::Eigen)
-  ament_add_gtest(test_online_navigation test/test_online_navigation.cpp
-    src/path_executor/monitoring/command_safety.cpp)
-  target_include_directories(test_online_navigation PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-  ament_target_dependencies(test_online_navigation rclcpp rog_map tf2_ros tf2_geometry_msgs)
-  target_link_libraries(test_online_navigation ${PROJECT_NAME}_planner Eigen3::Eigen)
-  ament_add_gtest(test_smac_wall_clearance test/test_smac_wall_clearance.cpp)
-  target_include_directories(test_smac_wall_clearance PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-  ament_target_dependencies(test_smac_wall_clearance rclcpp rog_map)
-  target_link_libraries(test_smac_wall_clearance ${PROJECT_NAME}_planner Eigen3::Eigen)
-  ament_add_gtest(test_fused_map_query test/test_fused_map_query.cpp)
-  target_include_directories(test_fused_map_query PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-  ament_target_dependencies(test_fused_map_query rog_map)
-  target_link_libraries(test_fused_map_query ${PROJECT_NAME}_planner Eigen3::Eigen)
-  ament_add_gtest(test_region_online_priority
-    test/test_region_online_priority.cpp
-    src/common/environment/region_control.cpp
-    src/common/environment/terrain_grid.cpp)
-  target_include_directories(test_region_online_priority PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-  ament_target_dependencies(test_region_online_priority
-    geometry_msgs interfaces nav_msgs rclcpp rog_map sensor_msgs tf2 tf2_geometry_msgs tf2_ros)
-  target_link_libraries(test_region_online_priority Eigen3::Eigen)
-  ament_add_gtest(test_replan_continuity test/test_replan_continuity.cpp)
-  target_include_directories(test_replan_continuity PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/minco/include>)
-  target_link_libraries(test_replan_continuity Eigen3::Eigen)
-  ament_add_gtest(test_mpc_gimbal_follow
-    test/test_mpc_gimbal_follow.cpp
-    src/path_executor/path_executor.cpp
-    src/path_executor/monitoring/command_safety.cpp
-    src/common/environment/terrain_grid.cpp)
-  target_include_directories(test_mpc_gimbal_follow PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-  ament_target_dependencies(test_mpc_gimbal_follow
-    geometry_msgs interfaces nav_msgs rclcpp rog_map sensor_msgs tf2 tf2_geometry_msgs tf2_ros)
-  target_link_libraries(test_mpc_gimbal_follow ${PROJECT_NAME}_mpc Eigen3::Eigen)
-  ament_add_gtest(test_region_yaw_ref
-    test/test_region_yaw_ref.cpp
-    src/common/environment/region_control.cpp
-    src/common/environment/terrain_grid.cpp)
-  target_include_directories(test_region_yaw_ref PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-  ament_target_dependencies(test_region_yaw_ref
-    geometry_msgs interfaces nav_msgs rclcpp rog_map sensor_msgs tf2 tf2_geometry_msgs tf2_ros)
-  target_link_libraries(test_region_yaw_ref Eigen3::Eigen)
-
-  ament_add_gtest(test_global_goal_cell_clearance
-    test/test_global_goal_cell_clearance.cpp)
-  target_include_directories(test_global_goal_cell_clearance PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/minco/include>)
-  ament_target_dependencies(test_global_goal_cell_clearance
-    geometry_msgs nav_msgs rclcpp rog_map tf2_ros)
-  target_link_libraries(test_global_goal_cell_clearance ${PROJECT_NAME}_planner Eigen3::Eigen)
-  ament_add_gtest(test_directed_ramp test/test_directed_ramp.cpp)
-  target_include_directories(test_directed_ramp PRIVATE include)
-  ament_target_dependencies(test_directed_ramp rog_map)
-  target_link_libraries(test_directed_ramp ${PROJECT_NAME}_planner Eigen3::Eigen)
-  ament_add_gtest(test_minco_two_stage
-    test/test_minco_two_stage.cpp)
-  target_include_directories(test_minco_two_stage PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/minco/include>)
-  ament_target_dependencies(test_minco_two_stage
-    nav_msgs rclcpp rog_map)
-  target_link_libraries(test_minco_two_stage ${PROJECT_NAME}_planner Eigen3::Eigen)
-  # 目标接近减速带：共享速度包络 + 弧长速度剖面（加减速能力分离）。
-  ament_add_gtest(test_goal_approach
-    test/test_goal_approach.cpp
-    src/path_planner/trajectory/arc_length_speed_profile.cpp)
-  target_include_directories(test_goal_approach PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-  target_link_libraries(test_goal_approach Eigen3::Eigen)
+  ament_add_gtest(test_grid_map test/test_grid_map.cpp)
+  target_link_libraries(test_grid_map ${PROJECT_NAME}_core)
+  ament_add_gtest(test_global_search test/test_global_search.cpp)
+  target_link_libraries(test_global_search ${PROJECT_NAME}_core)
+  ament_add_gtest(test_navigation_task test/test_navigation_task.cpp)
+  target_link_libraries(test_navigation_task ${PROJECT_NAME}_core)
+  ament_add_gtest(test_executor_config test/test_executor_config.cpp)
+  target_compile_definitions(test_executor_config PRIVATE EXECUTOR_CONFIG_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")
+  target_link_libraries(test_executor_config ${PROJECT_NAME}_core)
+  ament_add_gtest(test_mpc_obstacle_cost test/test_mpc_obstacle_cost.cpp)
+  target_link_libraries(test_mpc_obstacle_cost ${PROJECT_NAME}_mpc Eigen3::Eigen)
+  ament_add_gtest(test_minco_flat_ground test/test_minco_flat_ground.cpp)
+  target_link_libraries(test_minco_flat_ground ${PROJECT_NAME}_planner)
 endif()
 
 ament_package()

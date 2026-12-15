@@ -21,7 +21,7 @@ usage() {
 
 默认增量编译导航及其依赖，成功后启动导航和 RViz。
 默认启用底盘串口，地图模式取自 navigation_map.yaml。
-使用本仓库的源码配置，可传 navigation_config:=... 或 config_dir:=... 覆盖。
+使用本仓库的源码配置，可传 navigation_config:=...、config_dir:=... 或 map_config_dir:=... 覆盖。
 环境变量：ROS_SETUP（ROS 环境脚本）、NAV_BUILD_JOBS（编译线程数，默认 2）。
 HELP
 }
@@ -57,12 +57,22 @@ source "$ROS_SETUP"
 command -v colcon >/dev/null || { echo "错误：未找到 colcon，请先安装 colcon。" >&2; exit 1; }
 command -v ros2 >/dev/null || { echo "错误：未找到 ros2，请检查 ROS 环境。" >&2; exit 1; }
 
+# 无 sudo 环境可把 deb 解压到标准 build/ 下；CMake 会像查找系统依赖一样查找这些头文件。
+LOCAL_DEPS_DIR="$NAV_WORKSPACE/build/clangd-deps"
+if [[ -d "$LOCAL_DEPS_DIR/usr" ]]; then
+  LOCAL_DEPS_PREFIX="$LOCAL_DEPS_DIR/usr"
+  if [[ -d "$LOCAL_DEPS_DIR/opt/ros/jazzy" ]]; then
+    LOCAL_DEPS_PREFIX="$LOCAL_DEPS_PREFIX:$LOCAL_DEPS_DIR/opt/ros/jazzy"
+  fi
+  export CMAKE_PREFIX_PATH="$LOCAL_DEPS_PREFIX:${CMAKE_PREFIX_PATH:-}"
+fi
+
 # 包间顺序构建，包内限制线程，避免多个大型 C++ 包同时占满内存。
 export CMAKE_BUILD_PARALLEL_LEVEL="$NAV_BUILD_JOBS"
 export MAKEFLAGS="-j$NAV_BUILD_JOBS"
 echo "[1/3] 编译导航及依赖（每包 $NAV_BUILD_JOBS 线程）"
 colcon build --executor sequential --packages-up-to mas2027_nav_bringup \
-  --cmake-args -DBUILD_TESTING=ON
+  --cmake-args -DBUILD_TESTING=OFF
 
 echo "[2/3] 加载本次编译的工作区环境"
 source "$NAV_WORKSPACE/install/setup.bash"
@@ -75,6 +85,7 @@ fi
 for default_arg in \
   "navigation_config:=$NAV_WORKSPACE/mas2027_nav_bringup/config/navigation_map.yaml" \
   "config_dir:=$NAV_WORKSPACE/mas2027_nav_executor/config" \
+  "map_config_dir:=$NAV_WORKSPACE/mas2027_perception/map_server/config" \
   "use_rviz:=True"; do
   supplied=false
   for arg in "${launch_args[@]}"; do

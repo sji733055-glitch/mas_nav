@@ -7,7 +7,7 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 ament_python_install_package(${PROJECT_NAME})
 
 if(BUILD_TESTING)
-find_package(ament_lint_auto REQUIRED)
+  find_package(ament_lint_auto REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(navigation_configuration test/test_configuration.py)
   ament_add_pytest_test(navigation_launch_profiles test/test_navigation_launch.py)
@@ -17,7 +17,6 @@ find_package(ament_lint_auto REQUIRED)
     ament_cmake_flake8
   )
   ament_lint_auto_find_test_dependencies()
-
 endif()
 
 install(PROGRAMS
@@ -31,8 +30,8 @@ install(DIRECTORY launch/
   FILES_MATCHING PATTERN "*.py"
 )
 
-# Keep the map manifest as the single selection point. Historical maps remain
-# in the source tree, while an installed bringup contains only its active set.
+# The manifest selects localization PCD; map_server installs navigation msgpacks.
+# Historical PCDs remain in the source tree; install only the selected point cloud.
 function(_install_selected_map_file path)
   file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${path}")
   if(relative MATCHES "^\\.\\." OR IS_ABSOLUTE "${relative}")

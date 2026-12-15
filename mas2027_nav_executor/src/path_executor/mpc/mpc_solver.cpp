@@ -8,7 +8,7 @@
 
 #include <qpOASES.hpp>
 
-namespace minco_controller {
+namespace mas2027_nav_executor {
 
 MpcSolver::MpcSolver(const MPCConfig& config) : config_(config) {}
 
@@ -148,28 +148,9 @@ bool MpcSolver::buildCondensedQP(const State& curr, const std::vector<ReferenceP
     return true;
 }
 
-bool MpcSolver::solve(const State& curr, const std::vector<ReferencePoint>& ref_traj,
-    Control& out_u, std::vector<State>* out_pred) {
-    const int N = config_.horizon;
-    if (N <= 0) {
-        return false;
-    }
-    if (static_cast<int>(ref_traj.size()) < N) {
-        return false;
-    }
-
-    auto& H = hessian_;
-    auto& g = gradient_;
-    auto& lb = lower_;
-    auto& ub = upper_;
-    auto& A_con = constraints_;
-    auto& lbA = constraint_lower_;
-    auto& ubA = constraint_upper_;
-
-    if (!buildCondensedQP(curr, ref_traj, H, g, lb, ub, A_con, lbA, ubA)) {
-        return false;
-    }
-
+bool MpcSolver::solveQP(const Eigen::MatrixXd& H, const Eigen::VectorXd& g,
+    const Eigen::VectorXd& lb, const Eigen::VectorXd& ub, const Eigen::MatrixXd& A_con,
+    const Eigen::VectorXd& lbA, const Eigen::VectorXd& ubA, Eigen::VectorXd& solution) {
     const int nV = static_cast<int>(g.size());
     const int nC = static_cast<int>(lbA.size());
 
@@ -246,41 +227,196 @@ bool MpcSolver::solve(const State& curr, const std::vector<ReferencePoint>& ref_
 
     auto& xOpt = qp_solution_;
     xOpt.assign(static_cast<size_t>(nV), 0.0);
-    qp.getPrimalSolution(xOpt.data());
+    if (qp.getPrimalSolution(xOpt.data()) != qpOASES::SUCCESSFUL_RETURN)
+        return false;
+    solution.resize(nV);
+    for (int i = 0; i < nV; ++i)
+        solution[i] = static_cast<double>(xOpt[static_cast<size_t>(i)]);
+    return solution.allFinite();
+}
 
-    // 如果需要输出预测轨迹
+bool MpcSolver::optimizeObstacles(
+    const State& current, const ObstacleSampler& sampler, Eigen::VectorXd& solution) {
+    const auto& params = config_.obstacles;
+    if (!params.enable || params.weight == 0.0)
+        return true;
+    if (!sampler || !std::isfinite(params.weight) || params.weight < 0.0 ||
+        !std::isfinite(params.clearance) || params.clearance <= 0.0 ||
+        !std::isfinite(params.trust_radius) || params.trust_radius <= 0.0 ||
+        params.iterations < 1 || params.iterations > 5)
+        return false;
+    const int N = config_.horizon, nU = 3 * N;
+    const Eigen::Vector2d origin(current.x, current.y);
+    auto sample = [&](const Eigen::Vector2d& point, int stage) {
+        ObstacleSample result;
+        try {
+            result = sampler(point, (stage + 1) * config_.dt);
+        } catch (...) {
+            return ObstacleSample{};
+        }
+        result.valid =
+            result.valid && std::isfinite(result.distance) && result.gradient.allFinite();
+        return result;
+    };
+    auto positions = [&](const Eigen::VectorXd& controls) {
+        std::vector<Eigen::Vector2d> result;
+        result.reserve(N);
+        Eigen::Vector2d point = origin;
+        for (int k = 0; k < N; ++k) {
+            point += config_.dt * controls.segment<2>(3 * k);
+            result.push_back(point);
+        }
+        return result;
+    };
+    auto objective = [&](const Eigen::VectorXd& controls, double* soft_cost, double* min_distance) {
+        double penalty = 0.0, minimum = std::numeric_limits<double>::infinity();
+        const auto points = positions(controls);
+        for (int k = 0; k < N; ++k) {
+            const auto q = sample(points[k], k);
+            if (!q.valid)
+                return std::numeric_limits<double>::infinity();
+            minimum = std::min(minimum, q.distance);
+            const double residual = std::max(0.0, params.clearance - q.distance);
+            penalty += params.weight * residual * residual;
+        }
+        if (soft_cost)
+            *soft_cost = penalty;
+        if (min_distance)
+            *min_distance = minimum;
+        return 0.5 * controls.dot(hessian_ * controls) + gradient_.dot(controls) + penalty;
+    };
+    double best_cost = objective(solution, &last_obstacle_cost_, &last_obstacle_distance_);
+    if (!std::isfinite(best_cost))
+        return false;
+    if (last_obstacle_cost_ <= 1e-12)
+        return true;
+
+    for (int iteration = 0; iteration < params.iterations; ++iteration) {
+        Eigen::MatrixXd H = hessian_;
+        Eigen::VectorXd g = gradient_;
+        const auto nominal = positions(solution);
+        bool active = false;
+        for (int k = 0; k < N; ++k) {
+            auto q = sample(nominal[k], k);
+            if (!q.valid)
+                return false;
+            if (q.distance >= params.clearance)
+                continue;
+            active = true;
+            // Signed fields can have a zero gradient at a symmetric obstacle
+            // center. Probe both sides before declaring that no useful escape
+            // direction is available; ties consistently choose the left side.
+            if (q.gradient.norm() < 1e-6) {
+                Eigen::Vector2d tangent = nominal[k] - (k ? nominal[k - 1] : origin);
+                if (tangent.norm() < 1e-6)
+                    tangent = Eigen::Vector2d::UnitX();
+                tangent.normalize();
+                const Eigen::Vector2d normal(-tangent.y(), tangent.x());
+                double improvement = 1e-6;
+                for (const Eigen::Vector2d& direction :
+                    std::vector<Eigen::Vector2d>{normal, -normal, -tangent, tangent}) {
+                    constexpr double probe = 0.10;
+                    const auto offset = sample(nominal[k] + probe * direction, k);
+                    if (offset.valid && offset.distance - q.distance > improvement) {
+                        improvement = offset.distance - q.distance;
+                        q.gradient = std::min(2.0, improvement / probe) * direction;
+                    }
+                }
+                if (q.gradient.norm() < 1e-6)
+                    return false;
+            }
+            if (q.gradient.norm() > 2.0)
+                q.gradient *= 2.0 / q.gradient.norm();
+            Eigen::VectorXd a = Eigen::VectorXd::Zero(nU);
+            for (int j = 0; j <= k; ++j)
+                a.segment<2>(3 * j) = config_.dt * q.gradient;
+            const double b = params.clearance - q.distance + q.gradient.dot(nominal[k] - origin);
+            H.noalias() += 2.0 * params.weight * a * a.transpose();
+            g.noalias() -= 2.0 * params.weight * b * a;
+        }
+        if (!active)
+            break;
+        // A trust region keeps each distance linearization local. The previous
+        // feasible trajectory lies inside every new region, so these rows do not
+        // turn the obstacle penalty into an infeasible hard collision constraint.
+        const int base_rows = constraint_lower_.size();
+        Eigen::MatrixXd A = Eigen::MatrixXd::Zero(base_rows + 2 * N, nU);
+        Eigen::VectorXd lower(base_rows + 2 * N), upper(base_rows + 2 * N);
+        if (base_rows)
+            A.topRows(base_rows) = constraints_;
+        lower.head(base_rows) = constraint_lower_;
+        upper.head(base_rows) = constraint_upper_;
+        for (int k = 0; k < N; ++k) {
+            for (int axis = 0; axis < 2; ++axis) {
+                const int row = base_rows + 2 * k + axis;
+                for (int j = 0; j <= k; ++j)
+                    A(row, 3 * j + axis) = config_.dt;
+                lower[row] = nominal[k][axis] - origin[axis] - params.trust_radius;
+                upper[row] = nominal[k][axis] - origin[axis] + params.trust_radius;
+            }
+        }
+        Eigen::VectorXd proposed;
+        if (!solveQP(H, g, lower_, upper_, A, lower, upper, proposed))
+            return false;
+        ++last_obstacle_iterations_;
+        bool accepted = false;
+        for (double scale : {1.0, 0.5, 0.25, 0.125}) {
+            const Eigen::VectorXd trial = solution + scale * (proposed - solution);
+            const double cost = objective(trial, nullptr, nullptr);
+            if (std::isfinite(cost) &&
+                cost < best_cost - 1e-9 * std::max(1.0, std::abs(best_cost))) {
+                solution = trial;
+                best_cost = cost;
+                accepted = true;
+                break;
+            }
+        }
+        if (!accepted)
+            break;
+    }
+    return std::isfinite(objective(solution, &last_obstacle_cost_, &last_obstacle_distance_));
+}
+
+bool MpcSolver::solve(const State& curr, const std::vector<ReferencePoint>& ref_traj,
+    Control& out_u, std::vector<State>* out_pred, const ObstacleSampler& obstacles) {
+    const int N = config_.horizon;
+    last_obstacle_cost_ = 0.0;
+    last_obstacle_distance_ = 0.0;
+    last_obstacle_iterations_ = 0;
+    if (N <= 0 || static_cast<int>(ref_traj.size()) < N || !std::isfinite(config_.dt) ||
+        config_.dt <= 0.0 || !std::isfinite(curr.x) || !std::isfinite(curr.y) ||
+        !std::isfinite(curr.yaw))
+        return false;
+    for (int k = 0; k < N; ++k)
+        if (!ref_traj[k].pos.allFinite() || !ref_traj[k].vel.allFinite() ||
+            !std::isfinite(ref_traj[k].yaw) || !std::isfinite(ref_traj[k].yaw_rate))
+            return false;
+    if (!buildCondensedQP(curr, ref_traj, hessian_, gradient_, lower_, upper_, constraints_,
+            constraint_lower_, constraint_upper_))
+        return false;
+    Eigen::VectorXd solution;
+    if (!solveQP(hessian_, gradient_, lower_, upper_, constraints_, constraint_lower_,
+            constraint_upper_, solution) ||
+        !optimizeObstacles(curr, obstacles, solution))
+        return false;
     if (out_pred) {
         out_pred->clear();
         out_pred->reserve(N + 1);
         out_pred->push_back(curr);
-
-        State s = curr;
-        for (int i = 0; i < N; ++i) {
-            const double ux = static_cast<double>(xOpt[static_cast<size_t>(3 * i + 0)]);
-            const double uy = static_cast<double>(xOpt[static_cast<size_t>(3 * i + 1)]);
-            const double uw = static_cast<double>(xOpt[static_cast<size_t>(3 * i + 2)]);
-
-            // Same global integrator used by the condensed objective above.
-            s.x += config_.dt * ux;
-            s.y += config_.dt * uy;
-            s.yaw += config_.dt * uw;
-            out_pred->push_back(s);
+        State state = curr;
+        for (int k = 0; k < N; ++k) {
+            state.vx = solution[3 * k];
+            state.vy = solution[3 * k + 1];
+            state.omega = solution[3 * k + 2];
+            state.x += config_.dt * state.vx;
+            state.y += config_.dt * state.vy;
+            state.yaw += config_.dt * state.omega;
+            out_pred->push_back(state);
         }
     }
-
-    // 取第一个控制量 u0 (global)
-    const Eigen::Vector3d u0_global(
-        static_cast<double>(xOpt[0]), static_cast<double>(xOpt[1]), static_cast<double>(xOpt[2]));
-
-    // 记录上一帧全局速度，用于平滑加速度
-    last_u_global_ = u0_global;
-
-    // 直接输出全局速度
-    out_u.vx = u0_global.x();
-    out_u.vy = u0_global.y();
-    out_u.omega = u0_global.z();
-
+    last_u_global_ = solution.head<3>();
+    out_u = {solution[0], solution[1], solution[2]};
     return true;
 }
 
-} // namespace minco_controller
+} // namespace mas2027_nav_executor

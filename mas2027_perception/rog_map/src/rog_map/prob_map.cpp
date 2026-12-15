@@ -38,6 +38,7 @@ double elapsedMs(const std::chrono::steady_clock::time_point& start) {
         .count();
 }
 
+//三维向量比较函数，用于排序
 bool vec3iLess(const Vec3i& a, const Vec3i& b) {
     if (a.x() != b.x()) {
         return a.x() < b.x();
@@ -47,7 +48,7 @@ bool vec3iLess(const Vec3i& a, const Vec3i& b) {
     }
     return a.z() < b.z();
 }
-
+//去除重复的三维向量
 void uniqueVec3i(vec_E<Vec3i>& ids) {
     std::sort(ids.begin(), ids.end(), vec3iLess);
     ids.erase(std::unique(ids.begin(), ids.end(),
@@ -285,6 +286,7 @@ void ProbMap::updateOccPointCloud(const PointCloud& input_cloud) {
         if (insideLocalMap(pt_id_g)) {
             const int occ_hit_num = ceil(cfg_.l_occ / cfg_.l_hit);
             for (int j = 0; j < occ_hit_num; j++) {
+                //进入cache
                 insertUpdateCandidate(pt_id_g, true);
             }
             localmap_max = localmap_max.cwiseMax(p);
@@ -295,6 +297,7 @@ void ProbMap::updateOccPointCloud(const PointCloud& input_cloud) {
         local_map_bound_max_d_ = localmap_max;
         local_map_bound_min_d_ = localmap_min;
     }
+    //离开cache
     probabilisticMapFromCache();
     map_empty_ = false;
 }
@@ -317,6 +320,7 @@ void ProbMap::updateProbMap(
     runtime_stats_ = RuntimeStats{};
     const Vec3f& sensor_pos = sensor_pose.first;
     runtime_stats_.input_point_count = cloud.size();
+    //三种特殊情况处理
     if (cfg_.map_sliding_en && !insideLocalMap(map_center_pos) &&
         raycast_data_.batch_update_counter == 0) {
         std::cout << YELLOW << " -- [ROGMapCore] cur_pose out of map range, reset the map." << RESET
@@ -348,10 +352,8 @@ void ProbMap::updateProbMap(
     updateLocalBox(map_center_pos);
     const auto raycast_start = std::chrono::steady_clock::now();
     raycastProcess(cloud, sensor_pos);
+    //此时已经将点的hit与miss数据存入cache（raycast_data）
     runtime_stats_.raycast_time = elapsedMs(raycast_start);
-    // raycastProcess 把细分耗时写进 runtime_stats_，但紧随其后的 probabilisticMapFromCache()
-    // 开头会整表重置 runtime_stats_（见本函数开头），细分列会变成 0。这里先落地副本，
-    // 等本次更新全部结束后再写回，CSV 才能看到「并行段 / 合并段」各占多少。
     const double raycast_parallel_ms = runtime_stats_.raycast_parallel_time;
     const double raycast_merge_ms = runtime_stats_.raycast_merge_time;
     raycast_data_.batch_update_counter++;
@@ -375,16 +377,6 @@ void ProbMap::updateProbMap(
         esdf_map_->updateESDF3D(map_center_pos);
     }
 
-    /* 车体近距盲区清空：raycast_range_min 以内的体素既不会被命中（近距点在上面被 continue
-     跳过），也不会被射线扫到（射线从 raycast_range_min 处才开始推进），因此永远不会变成
-     KNOWN_FREE。unknown_as_occupied 打开时，投影层把这些「未观测」列判成 UNKNOWN→障碍，
-     二维距离场在车体自身位置变成 0 甚至负值，规划与执行层于是持续判 COLLISION、cmd_vel 恒 0。
-     原实现用 static bool 只在首帧清一次，机器人一移动或旋转就会重新落进未观测区；
-     改为「传感器每移动超过半个体素就重清一次」，使车体所在的一圈始终是自由空间。
-     注意 getLocalIndexHash 不做边界检查，越界写入会踩内存，故先用 insideLocalMap 过滤。 */
-    // This forced-free sphere only compensates for UNKNOWN-as-occupied inside
-    // the raycaster's blind radius. When unknown is already traversable, the
-    // sphere has no purpose and can erase a genuinely observed nearby wall.
     if (cfg_.unknown_as_occupied &&
         (!near_field_cleared_ ||
             (sensor_pos - last_near_field_clear_pos_).norm() > 0.5 * cfg_.resolution)) {
@@ -677,11 +669,6 @@ void ProbMap::updateCellState(
 }
 
 void ProbMap::probabilisticMapFromCache() {
-    //    int addr = getHashIndexFromGlobalIndex(Vec3i(41,
-    //                                                 -216,
-    //                                                 -6));
-    //    float ret = occupancy_buffer_[addr];
-    //    std::cout << "ret: " << ret << std::endl;
     while (!raycast_data_.update_cache_id_g.empty()) {
         Vec3f pos;
         Vec3i id_g = raycast_data_.update_cache_id_g.front();
@@ -886,13 +873,14 @@ void ProbMap::raycastProcessSerial(const PointCloud& input_cloud, const Vec3f& c
     }
 
     /// Step 1; Raycast and add to update cache.
-    const int& cloud_in_size = input_cloud.size();
+    const auto cloud_in_size = input_cloud.size();
     // new version of raycasting process
     auto raycasting_cloud = vec_Vec3f{};
     raycasting_cloud.reserve(cloud_in_size);
 
     // 1) process all non-inf points, update occupied probability
     int temperol_cnt{0};
+    //遍历点云
     for (const auto& pcl_p : input_cloud) {
         // 1.1) intensity filter
         if (cfg_.intensity_thresh > 0 && pcl_p.intensity < cfg_.intensity_thresh) {
@@ -900,6 +888,7 @@ void ProbMap::raycastProcessSerial(const PointCloud& input_cloud, const Vec3f& c
         }
 
         // 1.2) temporal filter
+        //减少点云的处理，减少计算量
         if (temperol_cnt++ % cfg_.point_filt_num) {
             continue;
         }
@@ -916,6 +905,7 @@ void ProbMap::raycastProcessSerial(const PointCloud& input_cloud, const Vec3f& c
                     continue;
                 }
                 posToGlobalIndex(p, pt_id_g);
+                //直接记录为命中
                 insertUpdateCandidate(pt_id_g, true);
                 runtime_stats_.raycast_used_point_count += 1.0;
                 // record cache box size;
@@ -926,19 +916,19 @@ void ProbMap::raycastProcessSerial(const PointCloud& input_cloud, const Vec3f& c
         }
 
         bool update_hit{true};
-        // 1.3) filter for virtual ceil and ground
+        // 1.3) 求出设置的虚拟天花板与虚拟地板与实际点云射线的截断交点
         if (p.z() > cfg_.virtual_ceil_height) {
             update_hit = false;
             // find the intersect point with the ceil
             const double dz = p.z() - cur_odom.z();
             const double pc = cfg_.virtual_ceil_height - cur_odom.z();
-            p = cur_odom + (p - cur_odom).normalized() * pc / dz;
+            p = cur_odom + (p - cur_odom) * pc / dz;
         } else if (p.z() < cfg_.virtual_ground_height) {
             update_hit = false;
             // find the intersect point with the ground
             const double dz = p.z() - cur_odom.z();
             const double pc = cfg_.virtual_ground_height - cur_odom.z();
-            p = cur_odom + (p - cur_odom).normalized() * pc / dz;
+            p = cur_odom + (p - cur_odom) * pc / dz;
         }
 
         // 1.4) bounding box filter
@@ -963,7 +953,7 @@ void ProbMap::raycastProcessSerial(const PointCloud& input_cloud, const Vec3f& c
             runtime_stats_.raycast_skipped_outside_count += 1.0;
         }
 
-        // record cache box size;
+        // 更新然后大的取大小的取小
         raycast_data_.cache_box_min = raycast_data_.cache_box_min.cwiseMin(p);
         raycast_data_.cache_box_max = raycast_data_.cache_box_max.cwiseMax(p);
 
@@ -976,7 +966,7 @@ void ProbMap::raycastProcessSerial(const PointCloud& input_cloud, const Vec3f& c
             insertUpdateCandidate(pt_id_g, true);
         }
     }
-
+    //并行中主要将这射线部分拆分
     if (cfg_.raycasting_en) {
         // 4) process all inf points, updae free probability
         for (const auto& p : raycasting_cloud) {
@@ -989,6 +979,7 @@ void ProbMap::raycastProcessSerial(const PointCloud& input_cloud, const Vec3f& c
                 if (!insideLocalMap(cur_ray_id_g)) {
                     break;
                 }
+                //射线中格子计为false
                 insertUpdateCandidate(cur_ray_id_g, false);
             }
         }
@@ -1013,6 +1004,7 @@ void ProbMap::raycastProcessParallel(const PointCloud& input_cloud, const Vec3f&
     hit_ids.reserve(input_cloud.size());
 
     int temperol_cnt{0};
+    //遍历点云
     for (const auto& pcl_p : input_cloud) {
         if (cfg_.intensity_thresh > 0 && pcl_p.intensity < cfg_.intensity_thresh) {
             continue;
@@ -1039,20 +1031,20 @@ void ProbMap::raycastProcessParallel(const PointCloud& input_cloud, const Vec3f&
             }
             continue;
         }
-
+        //虚拟天花板与地板截断
         bool update_hit{true};
         if (p.z() > cfg_.virtual_ceil_height) {
             update_hit = false;
             const double dz = p.z() - cur_odom.z();
             const double pc = cfg_.virtual_ceil_height - cur_odom.z();
-            p = cur_odom + (p - cur_odom).normalized() * pc / dz;
+            p = cur_odom + (p - cur_odom) * pc / dz;
         } else if (p.z() < cfg_.virtual_ground_height) {
             update_hit = false;
             const double dz = p.z() - cur_odom.z();
             const double pc = cfg_.virtual_ground_height - cur_odom.z();
-            p = cur_odom + (p - cur_odom).normalized() * pc / dz;
+            p = cur_odom + (p - cur_odom) * pc / dz;
         }
-
+        //raycast截断
         const double sqr_dis = (p - cur_odom).squaredNorm();
         if (sqr_dis > cfg_.sqr_raycast_range_max) {
             const double k = cfg_.raycast_range_max / sqrt(sqr_dis);
@@ -1064,7 +1056,7 @@ void ProbMap::raycastProcessParallel(const PointCloud& input_cloud, const Vec3f&
             runtime_stats_.raycast_skipped_near_count += 1.0;
             continue;
         }
-
+        // rayacast box
         if (((p - raycast_box_min).minCoeff() < 0) || ((p - raycast_box_max).maxCoeff() > 0)) {
             p = lineBoxIntersectPoint(p, cur_odom, raycast_box_min, raycast_box_max);
             update_hit = false;
@@ -1078,6 +1070,7 @@ void ProbMap::raycastProcessParallel(const PointCloud& input_cloud, const Vec3f&
 
         if (update_hit) {
             posToGlobalIndex(p, pt_id_g);
+            //串行计算中直接insert
             hit_ids.push_back(pt_id_g);
         }
     }
@@ -1092,13 +1085,16 @@ void ProbMap::raycastProcessParallel(const PointCloud& input_cloud, const Vec3f&
 #ifdef _OPENMP
 #pragma omp parallel num_threads(num_threads)
     {
+        //并行前的总数据
         const int tid = omp_get_thread_num();
         auto& local = local_buffers[static_cast<size_t>(tid)];
+
         raycaster::RayCaster local_raycaster;
         local_raycaster.setResolution(cfg_.resolution);
         Vec3f ray_pt;
 
 #pragma omp for schedule(dynamic, 32)
+        //并行计算射线中的无障碍区域
         for (int i = 0; i < static_cast<int>(raycasting_cloud.size()); ++i) {
             const Vec3f& p = raycasting_cloud[static_cast<size_t>(i)];
             const Vec3f raycast_start =
@@ -1116,6 +1112,7 @@ void ProbMap::raycastProcessParallel(const PointCloud& input_cloud, const Vec3f&
             }
         }
     }
+
 #else
     (void)local_buffers;
 #endif
@@ -1124,17 +1121,19 @@ void ProbMap::raycastProcessParallel(const PointCloud& input_cloud, const Vec3f&
     const auto merge_start = std::chrono::steady_clock::now();
     vec_E<Vec3i> miss_ids;
     size_t miss_count = 0;
+    //遍历各线程buffer
     for (const auto& local : local_buffers) {
         miss_count += local.miss_ids.size();
     }
     miss_ids.reserve(miss_count);
+    //遍历输入各线程buffer数据
     for (const auto& local : local_buffers) {
         miss_ids.insert(miss_ids.end(), local.miss_ids.begin(), local.miss_ids.end());
     }
 
     uniqueVec3i(hit_ids);
     uniqueVec3i(miss_ids);
-
+    //根据hitids与missids进行insert
     for (const auto& id_g : hit_ids) {
         insertUpdateCandidate(id_g, true);
     }
@@ -1148,6 +1147,7 @@ void ProbMap::raycastProcessParallel(const PointCloud& input_cloud, const Vec3f&
 
 void ProbMap::insertUpdateCandidate(const Vec3i& id_g, bool is_hit) {
     const auto& hash_id = getHashIndexFromGlobalIndex(id_g);
+    // cache内的id_g只保存一次 在后面从cache中取id_g保存到概率图中只取一次，取完清零
     raycast_data_.operation_cnt[hash_id]++;
     if (raycast_data_.operation_cnt[hash_id] == 1) {
         raycast_data_.update_cache_id_g.push(id_g);

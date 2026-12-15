@@ -1,0 +1,57 @@
+/**:
+  ros__parameters:
+    visualise_enable: false
+    global_map:
+      # 相对 map_server 的安装 share 目录；包内地图放在 maps/，外部地图可填绝对路径。
+      nav_map_path: maps/lab_map_20260921_211523_terrain.msgpack
+      frame_id: map
+      map_pub_topic: /global_map # 初始化后发布一次，晚加入的订阅者须使用 Transient Local
+
+    local_map:
+      # 输入完整去畸变点云；点坐标和里程计 pose 均在 odom 中。
+      cloud_topic: /cloud_registered_full
+      odom_topic: /Odometry
+      map_pub_topic: /local_map # GridMap；局部更新后发布，保留点云观测时间
+      frame_id: odom
+      base_frame: base_link
+      odom_buffer_size: 200 # 最大里程计缓存样本数
+      odom_max_time_diff_s: 0.02 # 点云与最近里程计允许的最大时间差（秒）
+      # lidar_link 原点在 base_link 中的平移（米），与 URDF lidar_joint 的 xyz 一致。
+      sensor_offset: [0.0156, -0.1978, 0.1100]
+
+      resolution: 0.1 # 米/格
+      map_size: [10.0, 10.0, 2.0] # 滑窗完整尺寸（米），z 轴保留多层体素
+      fix_map_origin: [0.0, 0.0, 0.0]
+      map_sliding:
+        threshold: -1.0 # 负值按 0 处理，跨格即跟随底盘中心
+
+      intensity_thresh: -1 # 不进行强度过滤，LIO 发布的强度为 0
+      point_filt_num: 2 # 每 N 个点处理一个
+      raycasting:
+        num_threads: 4
+        ray_range: [0.3, 10.0] # 最小/最大射线距离（米）
+        local_update_box: [999.0, 999.0, 999.0] # 完整尺寸（米），实际与滑窗取交集
+
+      # odom 坐标系中的绝对高度（米），用于限制三维概率更新。
+      virtual_ground_height: -0.80
+      virtual_ceil_height: 1.80
+
+      projection:
+        # odom 坐标系中的二维投影扫描高度（米），包含两端所在体素层。
+        z_min: -0.25
+        z_max: 0.25
+        min_observed_voxels: 2
+        surface_height_delta_max: 0.10
+        wall_height_delta_min: 0.20
+        wall_occupancy_ratio_min: 0.80
+        tunnel_height_delta_min: 0.24
+        tunnel_height_delta_max: 0.40
+        tunnel_occupancy_ratio_max: 0.55
+
+      probability:
+        p_hit: 0.90
+        p_miss: 0.45
+        p_min: 0.12
+        p_max: 0.97
+        p_occ: 0.85
+        p_free: 0.50

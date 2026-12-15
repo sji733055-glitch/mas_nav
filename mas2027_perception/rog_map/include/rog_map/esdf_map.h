@@ -60,12 +60,6 @@ public:
 
     void evaluateSecondGrad(const Eigen::Vector3d& pos, Eigen::Vector3d& grad);
 
-    void getPositiveESDFPointCloud(const rog_map::Vec3f& box_min_d, const rog_map::Vec3f& box_max_d,
-        const double& visualize_z, pcl::PointCloud<pcl::PointXYZI>& pcl_pc);
-
-    void getNegativeESDFPointCloud(const rog_map::Vec3f& box_min_d, const rog_map::Vec3f& box_max_d,
-        const double& visualize_z, pcl::PointCloud<pcl::PointXYZI>& pcl_pc);
-
 private:
     template <typename F_get_val, typename F_set_val>
     void fillESDF(F_get_val f_get_val, F_set_val f_set_val, const int& start, const int& end,

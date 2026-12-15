@@ -55,36 +55,27 @@ void loadYaml(const YAML::Node& yaml, const std::string& prefix, ParameterNode& 
     }
 }
 
-TEST(TerrainConfigLoading, RealYamlAndOverridesReachSharedConfiguration) {
+TEST(ProjectionConfigLoading, CurrentMapYamlAndTunnelOverridesReachConfiguration) {
     auto node = std::make_shared<ParameterNode>();
-    const auto perception = YAML::LoadFile(PERCEPTION_CONFIG_FILE);
-    loadYaml(perception["/**"]["ros__parameters"], "", *node);
-    const auto yaml = YAML::LoadFile(TERRAIN_CONFIG_FILE);
+    const auto yaml = YAML::LoadFile(MAP_CONFIG_FILE);
     loadYaml(yaml["/**"]["ros__parameters"], "", *node);
     rog_map::Config config;
-    EXPECT_NO_THROW(config.loadFromRosNode(node, "planner.rog_map"));
-    EXPECT_DOUBLE_EQ(config.terrain.undulating.min_peak_to_trough_m, .035);
+    EXPECT_NO_THROW(config.loadFromRosNode(node, "local_map.rog_map"));
+    EXPECT_DOUBLE_EQ(config.surface_height_delta_max, .08);
+    EXPECT_DOUBLE_EQ(config.tunnel_height_delta_min, .25);
     EXPECT_DOUBLE_EQ(config.tunnel_height_delta_max, .75);
-    EXPECT_DOUBLE_EQ(config.terrain.slope.min_length_m, .30);
-    EXPECT_DOUBLE_EQ(config.terrain.undulating.entry_max_slope_length_m, .15);
-    node->values["planner.rog_map.projection.terrain.slope.min_length_m"] =
-        rclcpp::ParameterValue(.4);
-    node->values["planner.rog_map.projection.terrain.undulating.entry_max_slope_length_m"] =
-        rclcpp::ParameterValue(.12);
-    node->values["planner.rog_map.projection.terrain.undulating.min_peak_to_trough_m"] =
-        rclcpp::ParameterValue(.055);
-    node->values["planner.rog_map.projection.terrain.slope.fit_radius_cells"] =
-        rclcpp::ParameterValue(7);
-    node->values["planner.rog_map.projection.terrain.tunnel.min_neighbor_support"] =
-        rclcpp::ParameterValue(8);
-    config.loadFromRosNode(node, "planner.rog_map");
-    EXPECT_DOUBLE_EQ(config.terrain.undulating.min_peak_to_trough_m, .055);
-    EXPECT_EQ(config.terrain.slope.fit_radius_cells, 7);
-    EXPECT_DOUBLE_EQ(config.terrain.slope.min_length_m, .4);
-    EXPECT_DOUBLE_EQ(config.terrain.undulating.entry_max_slope_length_m, .12);
-    EXPECT_EQ(config.terrain.tunnel.min_neighbor_support, 8);
-    node->values["planner.rog_map.projection.terrain.undulating.min_neighbor_"
-                 "correlation"] = rclcpp::ParameterValue(1.2);
-    EXPECT_THROW(config.loadFromRosNode(node, "planner.rog_map"), std::invalid_argument);
+    EXPECT_DOUBLE_EQ(config.tunnel_occupancy_ratio_max, .45);
+    for (const auto& value : node->values)
+        EXPECT_EQ(value.first.find("projection.terrain."), std::string::npos);
+    node->values["local_map.rog_map.projection.tunnel_height_delta_max"] =
+        rclcpp::ParameterValue(.6);
+    node->values["local_map.rog_map.projection.tunnel_occupancy_ratio_max"] =
+        rclcpp::ParameterValue(.3);
+    config.loadFromRosNode(node, "local_map.rog_map");
+    EXPECT_DOUBLE_EQ(config.tunnel_height_delta_max, .6);
+    EXPECT_DOUBLE_EQ(config.tunnel_occupancy_ratio_max, .3);
+    node->values["local_map.rog_map.projection.tunnel_occupancy_ratio_max"] =
+        rclcpp::ParameterValue(1.1);
+    EXPECT_THROW(config.loadFromRosNode(node, "local_map.rog_map"), std::invalid_argument);
 }
 } // namespace

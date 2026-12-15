@@ -22,7 +22,6 @@
 */
 
 #pragma once
-#include <rog_map/local_surface_grid.hpp>
 
 #include <limits>
 
@@ -34,20 +33,17 @@
 #include <rog_map/query_adapter.hpp>
 #include <rog_map/rog_map_core/common_lib.hpp>
 #include <super_utils/type_utils.hpp>
-#include <fmt/color.h>
 
 namespace rog_map {
 using namespace std;
-using super_utils::vec_Vec3i;
 using super_utils::RobotState;
 
 typedef pcl::PointXYZI PointType;
 typedef pcl::PointCloud<PointType> PointCloudXYZIN;
 
+// 每帧主线：三维概率占据 -> 二维柱投影 -> 可选距离场 -> 只读快照。
+// ROS 订阅、线程和可视化由 ROGMapROS 管理。
 class ROGMap : public ProbMap {
-    const bool IS = true;
-    const bool NOT = false;
-
     virtual const double getSystemWalltimeNow() = 0;
 
 public:
@@ -61,35 +57,6 @@ public:
 
     rog_map::Config getMapConfig() const {
         return cfg_;
-    }
-
-    bool isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, const double& max_dis = 999999,
-        const vec_Vec3i& neighbor_list = vec_Vec3i{}) const;
-
-    bool isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, Vec3f& free_local_goal,
-        const double& max_dis = 999999, const vec_Vec3i& neighbor_list = vec_Vec3i{}) const;
-
-    bool isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, const bool& use_inf_map = false,
-        const bool& use_unk_as_occ = false) const;
-
-    bool getNearestCellIs(const GridType& target_type, const Vec3f& start_pos, Vec3f& nearest_pt,
-        const double& max_dis) const {
-        return findNearestCellThat(IS, target_type, start_pos, nearest_pt, max_dis);
-    }
-
-    bool getNearestCellNot(const GridType& target_type, const Vec3f& start_pos, Vec3f& nearest_pt,
-        const double& max_dis) const {
-        return findNearestCellThat(NOT, target_type, start_pos, nearest_pt, max_dis);
-    }
-
-    bool getNearestInfCellIs(const GridType& target_type, const Vec3f& start_pos, Vec3f& nearest_pt,
-        const double& max_dis) const {
-        return findNearestInfCellThat(IS, target_type, start_pos, nearest_pt, max_dis);
-    }
-
-    bool getNearestInfCellNot(const GridType& target_type, const Vec3f& start_pos,
-        Vec3f& nearest_pt, const double& max_dis) const {
-        return findNearestInfCellThat(NOT, target_type, start_pos, nearest_pt, max_dis);
     }
 
     void probMapPosToGlobalIndex(const Vec3f& pos, Vec3i& id_g) const {
@@ -118,7 +85,6 @@ public:
 
 protected:
     std::shared_ptr<ProjectionLayer> layer_;
-    LocalSurfaceGrid local_surface_;
     std::shared_ptr<DynamicLayer> field_;
     std::shared_ptr<QueryAdapter> query_;
     std::unique_ptr<PerformanceMonitor> performance_monitor_;
@@ -134,17 +100,16 @@ protected:
 
     void updateMapInternal(const PointCloud& cloud, const Pose& pose);
 
+    // 投影更新：组装配置、合并脏列、扫描体素、刷新二维分类。
     void refreshLayers();
+    ColumnStats scanColumn(const Vec3i& start, int z_max,
+        const std::vector<double>& z_positions, const std::vector<int>& z_hash_deltas) const;
+    void updateProjectionStats();
+    void refreshField(bool layer_updated, bool mask_changed);
 
     void refreshQuery();
 
     void updateRobotState(const Pose& pose);
-
-    bool findNearestCellThat(const bool& is, const GridType& target_type, const Vec3f& start_pos,
-        Vec3f& nearest_pt, const double& max_dis) const;
-
-    bool findNearestInfCellThat(const bool& is, const GridType& target_type, const Vec3f& start_pos,
-        Vec3f& nearest_pt, const double& max_dis) const;
 
     RobotState robot_state_;
 };

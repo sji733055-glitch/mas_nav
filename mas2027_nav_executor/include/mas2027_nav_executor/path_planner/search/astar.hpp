@@ -1,69 +1,25 @@
-#ifndef MINCO_PLANNER__ASTAR_HPP_
-#define MINCO_PLANNER__ASTAR_HPP_
+#pragma once
 
-#include <algorithm>
-#include <cmath>
 #include <functional>
-#include <memory>
 #include <vector>
 
-#include "minco_core/map_query_interface.hpp"
+#include "mas2027_nav_executor/environment/map_query.hpp"
+#include "mas2027_nav_executor/path_planner/search/grid_path.hpp"
 
 namespace minco_planner {
 
+// 兼容 use_smac=false 的八邻域波前搜索。缓存只保留索引和代价，不持有地图裸指针。
 class Astar {
 public:
-    Astar(unsigned int nx, unsigned int ny);
-    ~Astar();
-
-    void setCostmap(const unsigned char* costmap, bool isROS = true, bool allow_unknown = true);
-    void setMap(const std::shared_ptr<rog_map::MapQueryInterface>& map);
-    void setStart(int x, int y);
-    void setGoal(int x, int y);
-    bool calcPath(int nplan);
-
-    void setupNavFn(bool keepit = false);
-    bool propNavFnAstar(int cycles, std::function<bool()> cancelChecker = nullptr);
-
-    float* getPathX() {
-        return pathx;
-    }
-    float* getPathY() {
-        return pathy;
-    }
-    int getPathLen() {
-        return npath;
-    }
-
-    void setSize(int nx, int ny);
+    bool createPath(const nav_grid::MapQueryInterface& map, mas2027_nav_executor::GridCell start,
+        mas2027_nav_executor::GridCell goal, bool allow_unknown,
+        mas2027_nav_executor::GridPath& path, const std::function<bool()>& cancelled);
 
 private:
-    void updateCell(int n);
-    void updateCellAstar(int n);
-
-    int nx, ny, ns;
-    const unsigned char* costarr;
-    float* potarr;
-    bool* pending;
-    int* current_width;
-    int* next_width;
-    int *gradx, *grady;
-    float *pathx, *pathy;
-    int npath;
-    int start[2];
-    int goal[2];
-    bool allow_unknown;
-    std::shared_ptr<rog_map::MapQueryInterface> map_;
-
-    float curT;
-    float priInc;
-
-    // Priority queue related
-    float *pb1, *pb2, *pb3;
-    int *curP, *nextP, *overP;
-    int curPe, nextPe, overPe;
+    std::vector<float> potential_;
+    std::vector<unsigned> parent_;
+    std::vector<bool> pending_;
+    std::vector<unsigned> current_, next_;
 };
 
 } // namespace minco_planner
-
-#endif // MINCO_PLANNER__ASTAR_HPP_

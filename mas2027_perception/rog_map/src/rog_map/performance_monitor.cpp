@@ -187,24 +187,6 @@ void PerformanceMonitor::recordValidCloud(double odom_age_ms) {
     last_valid_update_stamp_ = stamp;
 }
 
-void PerformanceMonitor::recordVizFrameBuilt() {
-    if (!enabled()) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    viz_built_total_ += 1.0;
-    viz_built_since_take_ += 1.0;
-}
-
-void PerformanceMonitor::recordVizFrameSkipped() {
-    if (!enabled()) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    viz_skipped_total_ += 1.0;
-    viz_skipped_since_take_ += 1.0;
-}
-
 void PerformanceMonitor::recordOdom(double stamp) {
     if (!enabled()) {
         return;
@@ -239,13 +221,6 @@ void PerformanceMonitor::fillInputStats(RuntimeStats& stats) {
     stats.odom_received_count = odom_received_count_;
     stats.odom_hz = hzFrom(odom_received_count_, first_odom_stamp_, last_odom_stamp_);
     stats.odom_age_ms = last_odom_age_ms_;
-    stats.last_viz_time_ms = last_viz_time_ms_;
-    // 取走「自上次取走后新增」的次数：fillInputStats 在每次更新开头都会被调用，
-    // 用增量才能让 detailed CSV 每行显示的就是那一次更新对应的构建/跳过情况。
-    stats.viz_built_count = viz_built_since_take_;
-    stats.viz_skipped_count = viz_skipped_since_take_;
-    viz_built_since_take_ = 0.0;
-    viz_skipped_since_take_ = 0.0;
 }
 
 void PerformanceMonitor::observeUpdate(const RuntimeStats& raw_stats) {
@@ -255,7 +230,7 @@ void PerformanceMonitor::observeUpdate(const RuntimeStats& raw_stats) {
     std::lock_guard<std::mutex> lock(mutex_);
     RuntimeStats stats = raw_stats;
     // 真实更新周期：从上次更新结束到这次更新结束的墙钟差。total_update_time 只覆盖
-    // updateMapInternal，不含其后的可视化快照构建（captureVizFrame），两者之差即那段不可见开销。
+    // updateMapInternal，两者之差用于观察等待新数据和线程调度的开销。
     const long long now_ns = steadyNowNs();
     if (last_observe_ns_ > 0) {
         const double period_ms = static_cast<double>(now_ns - last_observe_ns_) / 1.0e6;
@@ -319,8 +294,7 @@ void PerformanceMonitor::writeDetailedHeader() {
             "projection_mask_filter_time_ms", "projection_value_mask_time_ms",
             "projection_count_cells_time_ms", "projection_scanned_voxel_estimate",
             "projection_z_layers", "update_robot_state_time_ms", "update_period_ms",
-            "update_unaccounted_ms", "last_viz_time_ms", "viz_built_count", "viz_skipped_count",
-            "terrain_label_flat", "terrain_label_slope", "terrain_label_tunnel",
+            "update_unaccounted_ms", "terrain_label_flat", "terrain_label_slope", "terrain_label_tunnel",
             "terrain_geometry_time_ms", "terrain_slope_prefilter_rejections",
             "terrain_slope_fit_count", "terrain_wave_candidate_count",
             "terrain_wave_profile_check_count", "terrain_wave_profile_cache_hits",
@@ -333,8 +307,7 @@ void PerformanceMonitor::writeSummaryHeader() {
             "cloud_callback_hz", "map_update_hz", "field_update_hz", "last_total_update_time_ms",
             "last_raycast_time_ms", "last_projection_time_ms", "last_field_time_ms",
             "last_prob_update_time_ms", "last_decay_time_ms", "last_query_refresh_time_ms",
-            "last_update_period_ms", "last_update_unaccounted_ms", "last_viz_time_ms",
-            "last_viz_built", "last_viz_skipped", "last_full_reason_dirty_over_ratio",
+            "last_update_period_ms", "last_update_unaccounted_ms", "last_full_reason_dirty_over_ratio",
             "last_full_reason_periodic", "last_full_reason_explicit", "last_full_reason_geometry",
             "last_dirty_column_count", "last_projection_z_layers", "last_free_count",
             "last_passable_count", "last_occupied_count", "last_unknown_count",
@@ -370,8 +343,7 @@ void PerformanceMonitor::writeDetailedRow(const RuntimeStats& s) {
             num(s.projection_mask_filter_time), num(s.projection_value_mask_time),
             num(s.projection_count_cells_time), num(s.projection_scanned_voxel_estimate),
             num(s.projection_z_layers), num(s.update_robot_state_time), num(s.update_period_ms),
-            num(s.update_unaccounted_ms), num(s.last_viz_time_ms), num(s.viz_built_count),
-            num(s.viz_skipped_count), num(s.terrain_label_flat_count),
+            num(s.update_unaccounted_ms), num(s.terrain_label_flat_count),
             num(s.terrain_label_slope_count), num(s.terrain_label_tunnel_count),
             num(s.terrain_geometry_time), num(s.terrain_slope_prefilter_rejections),
             num(s.terrain_slope_fit_count), num(s.terrain_wave_candidate_count),
@@ -404,9 +376,7 @@ void PerformanceMonitor::maybeWriteSummary(double stamp) {
                 // 耗时，这几项排障时不可见；补上后未开 detailed CSV 的运行也能留下可判读数据。
                 num(stats_.prob_update_time), num(stats_.decay_time),
                 num(stats_.query_refresh_time), num(stats_.update_period_ms),
-                num(stats_.update_unaccounted_ms), num(stats_.last_viz_time_ms),
-                num(stats_.viz_built_count), num(stats_.viz_skipped_count),
-                num(stats_.full_reason_dirty_over_ratio), num(stats_.full_reason_periodic),
+                num(stats_.update_unaccounted_ms), num(stats_.full_reason_dirty_over_ratio), num(stats_.full_reason_periodic),
                 num(stats_.full_reason_explicit), num(stats_.full_reason_geometry),
                 num(stats_.dirty_column_count), num(stats_.projection_z_layers),
                 num(stats_.free_count), num(stats_.passable_count), num(stats_.occupied_count),
