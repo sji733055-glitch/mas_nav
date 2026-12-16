@@ -32,22 +32,21 @@ public:
         command_sub_ = create_subscription<interfaces::msg::ChassisCommand>(
             "/nav_executor/chassis_cmd", rclcpp::QoS(1),
             [this](interfaces::msg::ChassisCommand::ConstSharedPtr msg) {
-                if (!std::isfinite(msg->vx) || !std::isfinite(msg->vy)) {
+                if (!std::isfinite(msg->vx) || !std::isfinite(msg->vy) ||
+                    !std::isfinite(msg->w)) {
                     vx_ = 0.0f;
                     vy_ = 0.0f;
+                    w_ = 0.0f;
+                    mode_ = 0;
                     has_command_ = false;
                     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-                        "Non-finite chassis command; zeroing translation");
+                        "Non-finite chassis command; zeroing velocity and mode");
                     return;
                 }
                 vx_ = msg->vx;
                 vy_ = msg->vy;
-                follow_gimbal_ = msg->follow_gimbal && std::isfinite(msg->small_yaw_ref);
-                small_yaw_ref_ = follow_gimbal_ ? std::remainder(msg->small_yaw_ref, 360.0f) : 0.0f;
-                if (msg->follow_gimbal && !follow_gimbal_) {
-                    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-                        "Non-finite small-yaw reference; clearing follow_gimbal request");
-                }
+                w_ = msg->w;
+                mode_ = msg->mode;
                 last_command_ = std::chrono::steady_clock::now();
                 has_command_ = true;
             });
@@ -58,10 +57,10 @@ public:
 
     ~NavSerialBridge() override {
         if (fd_ >= 0) {
-            const auto stop = nav_serial_bridge::make_command(0.0f, 0.0f, 0.0f, false);
+            const auto stop = nav_serial_bridge::make_command(0.0f, 0.0f, 0.0f, 0);
             const ssize_t written = ::write(fd_, stop.data(), stop.size());
             if (written != static_cast<ssize_t>(stop.size())) {
-                RCLCPP_WARN(get_logger(), "Could not send final zero-translation frame");
+                RCLCPP_WARN(get_logger(), "Could not send final zero-velocity/mode frame");
             }
             ::close(fd_);
         }
@@ -183,9 +182,9 @@ private:
         const bool fresh = has_command_ && now - last_command_ <= kCommandTimeout;
         const float vx = fresh ? vx_ : 0.0f;
         const float vy = fresh ? vy_ : 0.0f;
-        const bool follow = fresh && follow_gimbal_;
-        const float ref = fresh ? small_yaw_ref_ : 0.0f;
-        const auto frame = nav_serial_bridge::make_command(vx, vy, ref, follow);
+        const float w = fresh ? w_ : 0.0f;
+        const uint8_t mode = fresh ? mode_ : 0;
+        const auto frame = nav_serial_bridge::make_command(vx, vy, w, mode);
         const ssize_t written = ::write(fd_, frame.data(), frame.size());
         if (written != static_cast<ssize_t>(frame.size())) {
             ++failed_tx_frames_;
@@ -203,7 +202,7 @@ private:
         last_tx_time_ = now;
         if (has_command_ && !fresh) {
             RCLCPP_WARN_THROTTLE(
-                get_logger(), *get_clock(), 1000, "Chassis command timed out; zeroing translation");
+                get_logger(), *get_clock(), 1000, "Chassis command timed out; zeroing velocity and mode");
         }
         if (now - last_diag_time_ >= kDiagnosticsPeriod) {
             const double seconds = std::chrono::duration<double>(now - last_diag_time_).count();
@@ -236,8 +235,8 @@ private:
     int fd_{-1};
     float vx_{0.0f};
     float vy_{0.0f};
-    float small_yaw_ref_{0.0f};
-    bool follow_gimbal_{false};
+    float w_{0.0f};
+    uint8_t mode_{0};
     bool has_command_{false};
     std::chrono::steady_clock::time_point last_command_{};
     std::chrono::steady_clock::time_point last_connect_attempt_{};

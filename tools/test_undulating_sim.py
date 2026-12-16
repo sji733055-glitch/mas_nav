@@ -101,9 +101,9 @@ def run(args):
             until=time.monotonic()+.3
             while time.monotonic()<until:rclpy.spin_once(node,timeout_sec=.02)
     paired=[(regions[t],commands[t]) for t in regions.keys()&commands.keys()]
-    follow=[(r,c) for r,c in paired if r.terrain_label==7 and c.follow_gimbal]
-    unsafe=[(r,c) for r,c in follow if not r.gimbal_heading_ready and math.hypot(c.vx,c.vy)>.02]
-    ready_moves=[(r,c) for r,c in follow if r.gimbal_heading_ready and c.mode==7 and math.hypot(c.vx,c.vy)>.02]
+    mode7=[(r,c) for r,c in paired if r.terrain_label==7 and c.mode == 7]
+    unsafe=[(r,c) for r,c in mode7 if not r.gimbal_heading_ready and math.hypot(c.vx,c.vy)>.02]
+    ready_moves=[(r,c) for r,c in mode7 if r.gimbal_heading_ready and c.mode==7 and math.hypot(c.vx,c.vy)>.02]
     c,s=math.cos(geometry['angle_rad']),math.sin(geometry['angle_rad'])
     ready_on_road=0
     if positions:
@@ -119,7 +119,7 @@ def run(args):
     result={'arrived':arrived,'error':error,'clouds':state['clouds'],'max_label7_cells':state['labels7'],
             'mapping_seconds':args.mapping_seconds,
             'max_outside_label7_cells':state['outside_labels7'],
-            'paths':state['paths'],'paired_ticks':len(paired),'undulating_follow_ticks':len(follow),
+            'paths':state['paths'],'paired_ticks':len(paired),'undulating_mode7_ticks':len(mode7),
             'ready_mode7_moving_ticks':len(ready_moves),'unready_translation_ticks':len(unsafe),
             'ready_mode7_over_wave_ticks':ready_on_road,
             'traversed_wave_bins':len(wave_bins),
@@ -132,7 +132,7 @@ def run(args):
     (args.output/'control.json').write_text(json.dumps([
         {'stamp':stamp(r)*1e-9,'label':r.terrain_label,'mode':c.mode,'phase':r.phase,
          'ready':r.gimbal_heading_ready,'heading_error_deg':r.gimbal_heading_error_deg,
-         'follow':c.follow_gimbal,'vx':c.vx,'vy':c.vy} for r,c in sorted(paired,key=lambda p:stamp(p[0]))])+'\n')
+         'w':c.w,'vx':c.vx,'vy':c.vy} for r,c in sorted(paired,key=lambda p:stamp(p[0]))])+'\n')
     print(json.dumps(result),flush=True)
     node.destroy_node();rclpy.shutdown()
     return result['passed']

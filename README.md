@@ -133,7 +133,7 @@ cd /home/mas/桌面/mas_vision/build
 
 视觉台架入口不启动相机，只在 CDC0 发送零目标角、`fire_advice=0`。导航桥只接收
 `/nav_executor/chassis_cmd` 的导航系统指令；没有新指令或指令超过 300 ms 时在 CDC1
-发送零平移速度、小 yaw ref 和请求标志均为零的 16 字节帧。下位机自动模式的自转由下位机自身生成。不要同时运行视觉 `./base` 或第二个
+发送 `vx/vy/w/mode` 均为零的 16 字节帧。正常指令包含平移速度（m/s）、角速度（rad/s）和底盘模式（uint8），下位机需同步更新协议。不要同时运行视觉 `./base` 或第二个
 导航桥。视觉每 3 秒的 `[serial-rate]` 目标为发送约 250 Hz、接收约 500 Hz，
 `tx_err`、`crc_errors`、`dropped_bytes`、`queue_dropped` 应为 0；导航每 5 秒的
 `CDC1` 目标为发送约 50 Hz、接收约 500 Hz，写入和 CRC 错误应为 0。

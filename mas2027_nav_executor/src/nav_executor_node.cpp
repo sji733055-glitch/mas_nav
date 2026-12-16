@@ -177,8 +177,7 @@ void NavExecutorNode::publishCommand(const ExecutorOutput& output, const rclcpp:
     chassis_command.vx = static_cast<float>(output.command.linear.x);
     chassis_command.vy = static_cast<float>(output.command.linear.y);
     chassis_command.mode = static_cast<uint8_t>(config_.chassis_mode);
-    chassis_command.small_yaw_ref = 0.0F;
-    chassis_command.follow_gimbal = false;
+    chassis_command.w = static_cast<float>(output.command.angular.z);
     chassis_command_pub_->publish(chassis_command);
     const auto& safety = tracker_->lastSafetyDetail();
     TrackingMonitor::logStatus({output.status, safety.reason, safety.value, safety.threshold},

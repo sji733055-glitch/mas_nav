@@ -144,7 +144,7 @@ map_files:
 
 执行器用 `include/mas2027_nav_executor/config.hpp` 中的 `loadFromRosNode(node, prefix)` 按前缀加载和校验参数。`/nav_executor` 加载 `node.*`、`mpc.*`，`/nav_executor_planner` 加载 `planner.*`。三份 YAML 位于 `mas2027_nav_executor/config/`，地图配置位于 `mas2027_perception/map_server/config/params.yaml`。`node.*` 和 `mpc.*` 为启动参数。修改 YAML 后重启，安装目录中的副本需重新编译安装。
 
-底盘自转由下位机控制，导航不提供外部自转角速度订阅。`/cmd_vel.angular.z` 保留轨迹执行器输出的 MPC 角速度（rad/s），等待输入或安全检查失败时为零；串口协议不发送该角速度。导航发布平移速度与固定底盘模式，底盘消息中的 `small_yaw_ref=0`、`follow_gimbal=false`；不再计算云台跟随角度或等待航向就绪。
+底盘接口 `ChassisCommand` 保留 `header`，控制字段为 `float32 vx`、`float32 vy`、`float32 w` 和 `uint8 mode`。`vx/vy` 单位为 m/s，`w` 为绕 +Z 逆时针为正的角速度（rad/s），与 `/cmd_vel.angular.z` 相同；`mode` 使用 `node.chassis_mode`。等待输入或安全检查失败时输出零速度。CDC1 下发帧为 16 字节：`0xB5 + vx/vy/w`（三个小端 IEEE-754 float32）`+ mode`（uint8）`+ CRC16`（小端，初值 0xFFFF，多项式 0x8408）。无新指令、指令超过 300 ms 或速度含非有限值时，三个速度及模式均置零。下位机需同步采用此字段布局和角速度单位。
 
 | 文件 | 内容 |
 | --- | --- |
